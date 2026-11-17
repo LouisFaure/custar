@@ -379,6 +379,9 @@ def _sa_chunks_filtered(G2, N2, D, SA, M):
 def genome_generate(gdir, fasta, opt, command_line: str = "", sa_index_nbases: int = 14, chr_bin_bits: int = 18,
                     sparse_d: int = 1, suffix_max: int = -1, sjdb_overhang: int | None = None,
                     limit_sjdb_insert: int = 1000000, consensus: str = "-") -> None:
+    """``--runMode genomeGenerate``: write STAR's index of the FASTA files into gdir (Genome, SA, SAindex,
+    chromosome tables, and with ``opt.sjdbGTFfile`` or ``opt.sjdbFileChrStartEnd`` the junctions inserted), the same
+    files as STAR 2.7.2a. The suffix array is sorted on the GPU."""
     import cupy as cp
 
     gdir = Path(gdir)

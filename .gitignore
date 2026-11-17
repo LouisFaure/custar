@@ -6,3 +6,4 @@ tests/data/*
 !tests/data/README.md
 bench/
 docs/_build/
+docs/generated/
