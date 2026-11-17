@@ -233,11 +233,13 @@ def _sorted_windows(WC, wcoff, nW, read_of_win, waoff):
     return local[order].astype(cp.uint32)
 
 
-def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, read_range=None, compact=True):
+def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, read_range=None, compact=True,
+           arena=None):
     """stitch_windows on every window with aligns (of the reads in read_range = (a, b) when given); windows over
     TR_CAP transcripts run again with room for alignTranscriptsPerWindowNmax; windows of pairs that recorded a
     transcript through maxScoreMate run again with the maxScoreMate of the windows before them. With compact, the
-    transcripts are then packed (_compact): less memory to hold, but a copy of them while packing."""
+    transcripts are then packed (_compact): less memory to hold, but a copy of them while packing. arena: a buffer for
+    the first room for transcripts (used if large enough; free again once packed)."""
     import cupy as cp
 
     n = len(reads)
@@ -269,7 +271,7 @@ def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, re
         first[1:] = jobs[1:nj, 0] != jobs[: nj - 1, 0]
         jobs[:nj, 2] = cp.where(first, 0, 0x7FFFFFFF).astype(cp.uint32)
         jobs[:nj, 3] = jobs[:nj, 2]
-    slots, slotptr, idxptr = _slot_buffers(caps, tr_bytes)
+    slots, slotptr, idxptr = _slot_buffers(caps, tr_bytes, arena)
     buffers = [slots]
     outs = cp.zeros((max(nj, 1), WINOUT_BYTES // 4), dtype=cp.uint32)
     common = (WC, WA, WS, reads.R0, reads.R2, reads.roff, reads.Lread, reads.rlen0, reads.rlen1, reads.mm)
@@ -476,41 +478,62 @@ def _compact(nj: int, outs, slotptr, idxptr, tr_bytes: int) -> Slots:
 
 
 STITCH_CHUNK_BYTES = None  # room for transcripts reserved at once in stitching (then packed); None: from free memory
-STITCH_FREE_SHARE = 0.25  # of the GPU's free memory (with the pool's free blocks), when STITCH_CHUNK_BYTES is None
+STITCH_FREE_SHARE = 0.25  # of the GPU's free memory, when STITCH_CHUNK_BYTES is None
 
 
-def _stitch_budget() -> int:
+def _stitch_budget(release: bool = False) -> int:
+    """A share of the free GPU memory (within the pool's limit, if any). release: the pool's free blocks are given
+    back first and not counted; the pieces of the pool left free between live arrays do not hold a large buffer, so
+    counting them overstates what the chunks can get (without release they count, for the many small launches of
+    _sub_slices)."""
     import cupy as cp
 
     if STITCH_CHUNK_BYTES is not None:
         return STITCH_CHUNK_BYTES
     pool = cp.get_default_memory_pool()
-    free = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
+    if release:
+        pool.free_all_blocks()
+        free, held = cp.cuda.runtime.memGetInfo()[0], pool.total_bytes()
+    else:
+        free, held = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes(), pool.used_bytes()
     if pool.get_limit():  # (a pool capped below the GPU)
-        free = min(free, pool.get_limit() - pool.used_bytes())
+        free = min(free, pool.get_limit() - held)
     return max(int(free * STITCH_FREE_SHARE), 1 << 28)
+
+
+def _room_per_read(reads: Reads, waoff, nW, nW2, WS, opt: StarOptions):
+    """On the host, the cumulative bytes of the first room for transcripts (and their order indices) of the reads:
+    stitch()'s first capacities of their windows."""
+    import cupy as cp
+
+    n = len(reads)
+    nwin = int(waoff[-1])
+    if not n:
+        return np.zeros(0, np.int64)
+    ws = WS.view(cp.uint32).reshape(-1, WINSTATE_BYTES // 4)[:nwin]
+    read_of_win = cp.repeat(cp.arange(n, dtype=cp.uint32), nW.astype(cp.int64))
+    live = (ws[:, 0] > 0) & (nW2[read_of_win] > 0)
+    nwa = ws[:, 0].astype(cp.int64)
+    cap = cp.where(nwa <= 4, TR_CAPS[0], cp.where(nwa <= 12, TR_CAPS[1], opt.alignTranscriptsPerWindowNmax))
+    room = cp.where(live, cp.minimum(cap, opt.alignTranscriptsPerWindowNmax), 0) * (_tr_bytes() + 4)
+    per_read = cp.zeros(n, dtype=cp.int64)
+    if nwin:
+        cp.add.at(per_read, read_of_win.astype(cp.int64), room)
+    return cp.cumsum(per_read).get()
 
 
 def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
     """stitch() on chunks of reads (all the windows of a read in one) that each reserve at most the stitching budget of
     room for transcripts (a share of the free GPU memory), their packed transcripts put together: the same result,
     the GPU memory of the room for one chunk only. Each chunk repeats stitching's rounds, so a group that fits is
-    one chunk."""
+    one chunk. The chunks' first room is one buffer, allocated once: allocated again for each chunk, it would have to
+    fit between the packed transcripts of the chunks before it."""
     import cupy as cp
 
     n = len(reads)
     nwin = int(waoff[-1])
-    ws = WS.view(cp.uint32).reshape(-1, WINSTATE_BYTES // 4)[:nwin]
-    read_of_win = cp.repeat(cp.arange(n, dtype=cp.uint32), nW.astype(cp.int64))
-    live = (ws[:, 0] > 0) & (nW2[read_of_win] > 0)
-    nwa = ws[:, 0].astype(cp.int64)
-    cap = cp.where(nwa <= 4, TR_CAPS[0], cp.where(nwa <= 12, TR_CAPS[1], opt.alignTranscriptsPerWindowNmax))
-    room = cp.where(live, cp.minimum(cap, opt.alignTranscriptsPerWindowNmax), 0) * _tr_bytes()
-    per_read = cp.zeros(n, dtype=cp.int64)
-    if nwin:
-        cp.add.at(per_read, read_of_win.astype(cp.int64), room)
-    cum = cp.cumsum(per_read).get() if n else np.zeros(0, np.int64)
-    budget = _stitch_budget()
+    cum = _room_per_read(reads, waoff, nW, nW2, WS, opt)
+    budget = _stitch_budget(release=True)
     if not n or cum[-1] <= budget:  # one chunk: nothing to gain from packing
         return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, compact=False)
     edges = [0]
@@ -518,11 +541,13 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
         a = edges[-1]
         z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
         edges.append(min(max(z, a + 1), n))
+    ends = cum[np.array(edges[1:]) - 1]
+    arena = cp.empty(max(int(np.max(np.diff(ends, prepend=0))), 1), dtype=cp.uint8)
     jobs_l, outs_l, sp_l, ip_l, caps_l, bufs = [], [], [], [], [], []
     win_job = cp.full(max(nwin, 1), -1, dtype=cp.int32)
     nj = 0
     for a, b in zip(edges[:-1], edges[1:], strict=True):
-        j, wj, o, sl = stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(a, b))
+        j, wj, o, sl = stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(a, b), arena=arena)
         m = int(cp.count_nonzero(wj >= 0))
         if m:
             win_job = cp.where(wj >= 0, wj + nj, win_job).astype(cp.int32)
@@ -534,6 +559,7 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
             bufs += sl.buffers
             nj += m
         del j, wj, o, sl
+    del arena
     if not nj:
         return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(0, 0))
 
@@ -590,14 +616,16 @@ class Slots:
     caps: object
 
 
-def _slot_buffers(caps, tr_bytes: int):
-    """One buffer holding cap transcripts and cap order indices per job; the addresses of each job's part."""
+def _slot_buffers(caps, tr_bytes: int, into=None):
+    """One buffer holding cap transcripts and cap order indices per job (into, when it is large enough); the
+    addresses of each job's part."""
     import cupy as cp
 
     off = _scan(caps.astype(cp.uint64))
     total = int(off[-1])
     tr_part = total * tr_bytes
-    buf = cp.empty(max(tr_part + 4 * total, 1), dtype=cp.uint8)
+    need = max(tr_part + 4 * total, 1)
+    buf = into if into is not None and into.nbytes >= need else cp.empty(need, dtype=cp.uint8)
     base = buf.data.ptr
     slotptr = cp.uint64(base) + off[:-1] * cp.uint64(tr_bytes)
     idxptr = cp.uint64(base + tr_part) + off[:-1] * cp.uint64(4)
