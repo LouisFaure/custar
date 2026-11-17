@@ -145,6 +145,10 @@ def align_reads(
             al = align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, chim=chim and stage < 2)
         except cp.cuda.memory.OutOfMemoryError as e:  # (nothing done for the batch yet: it can be split)
             raise _TooBig from e
+        except cp.cuda.driver.CUDADriverError as e:  # a kernel launch without room for its local memory
+            if "OUT_OF_MEMORY" not in str(e):
+                raise
+            raise _TooBig from e
         if verbose:
             cp.cuda.Device().synchronize()
         tm["align"] += time.perf_counter() - t
