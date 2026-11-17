@@ -856,3 +856,58 @@ def test_stitching_in_chunks(case, tmp_path, monkeypatch):
     for f in ["SJ.out.tab", "Chimeric.out.junction"]:
         if (rd / f).exists():
             assert (tmp_path / f).read_text() == (rd / f).read_text(), f
+
+
+def test_bgzf_blocks_on_the_host():
+    """The writer's fallback when the GPU has no room for nvCOMP's buffers: zlib on the host, the same blocks of the
+    same data as on the GPU (stored blocks included)."""
+    import gzip
+
+    import cupy as cp
+    import numpy as np
+
+    from custar.bamout import bgzf_blocks, bgzf_blocks_host
+
+    def isizes(b):
+        out, i = [], 0
+        while i < len(b):
+            s = int.from_bytes(b[i + 16 : i + 18], "little") + 1
+            out.append(int.from_bytes(b[i + s - 4 : i + s], "little"))
+            i += s
+        return out
+
+    rng = np.random.default_rng(0)
+    for n in (1, 65280, 65281, 300000):
+        d = np.concatenate([rng.integers(0, 4, n // 2, dtype=np.uint8), rng.integers(0, 256, n - n // 2, np.uint8)])
+        host = bgzf_blocks_host(d, 2)
+        gpu = bgzf_blocks(cp.asarray(d), 2).get().tobytes()
+        assert gzip.decompress(host) == d.tobytes() == gzip.decompress(gpu)
+        assert isizes(host) == isizes(gpu)
+
+
+def test_bam_writer_keeps_short_writes(tmp_path):
+    """Bytes shorter than a BGZF block (the header) wait in the writer, copied on its stream: the writer is done with
+    the caller's bytes before it lets them go, even while its stream is late (busy here; under another process's
+    work on a shared GPU), and the caller's next arrays reuse their memory at once."""
+    import gzip
+
+    import cupy as cp
+    import numpy as np
+
+    from custar.bamout import BamWriter
+
+    spin = cp.RawKernel(r"""extern "C" __global__ void spin(long long n) {
+        long long t0 = clock64(); while (clock64() - t0 < n) {} }""", "spin")
+    head = np.frombuffer(b"BAM\x01" + bytes(range(256)) * 40, np.uint8)
+    cp.arange(100, dtype=cp.uint8)[3:].copy()  # (the copy kernel loaded: a module load would wait for the stream)
+    cp.cuda.Device().synchronize()
+    w = BamWriter(tmp_path / "x.bam")
+    with w._stream:
+        spin((1,), (1,), (np.int64(2_000_000_000),))  # about a second
+    d = cp.asarray(head)
+    w.write(d)
+    del d
+    w._q.join()
+    cp.zeros(head.size, cp.uint8)  # the block of d, if the writer gave it back
+    w.close()
+    assert gzip.decompress((tmp_path / "x.bam").read_bytes()) == head.tobytes()
