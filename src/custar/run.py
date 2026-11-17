@@ -644,7 +644,7 @@ def _split_mates(batch):
             codes=batch.codes, quals=batch.quals, offsets=batch.offsets[k::2], lengths=batch.lengths[k::2],
             names=batch.names, name_offsets=batch.name_offsets[k::2], name_lengths=batch.name_lengths[k::2],
             first_id=batch.first_id // 2, seqs=batch.seqs, filt=batch.filt[k::2] if batch.filt is not None else None,
-            read_ids=batch.read_ids, file_index=batch.file_index)
+            read_ids=batch.read_ids, file_index=batch.file_index, file_indices=batch.file_indices)
     return half(0), half(1)
 
 
@@ -669,7 +669,8 @@ def _limit(groups, n: int, pairs: bool):
                             names=b.names, name_offsets=b.name_offsets[:keep], name_lengths=b.name_lengths[:keep],
                             first_id=b.first_id, seqs=b.seqs, filt=b.filt[:keep] if b.filt is not None else None,
                             read_ids=b.read_ids[: keep // k] if b.read_ids is not None else None,
-                            file_index=b.file_index)
+                            file_index=b.file_index,
+                            file_indices=b.file_indices[: keep // k] if b.file_indices is not None else None)
         return
 
 

@@ -194,6 +194,42 @@ def test_several_files(case, tmp_path):
         assert records(tmp_path / f) == records(ref / f), f
 
 
+def test_solo_several_files(tmp_path):
+    """STARsolo with comma-separated read files, a read group each, and BySJout: the held reads keep the read group of
+    their file when the cDNA reads are split from the barcode reads (no STAR reference: each record's RG is checked
+    against the file its read is in)."""
+    import struct
+
+    from custar.cli import main
+
+    gdir, wl = need("star_chr19_dense", "wl_3M.txt")
+    files = {}
+    for src in ["reads_se.fq", "reads_bc.fq"]:
+        lines = (DATA / src).read_text().splitlines(keepends=True)
+        half = len(lines) // 8 * 4
+        for part, chunk in (("a", lines[:half]), ("b", lines[half:])):
+            p = tmp_path / f"{part}_{src}"
+            p.write_text("".join(chunk))
+            files.setdefault(src, []).append(str(p))
+    lines = (DATA / "reads_se.fq").read_text().splitlines()
+    half = len(lines) // 8 * 4
+    lane = {x.split()[0][1:].encode(): b"lane1" if i < half else b"lane2" for i, x in enumerate(lines) if i % 4 == 0}
+    out = tmp_path / "out"
+    main(["--genomeDir", str(gdir), "--readFilesIn", ",".join(files["reads_se.fq"]), ",".join(files["reads_bc.fq"]),
+          "--outFileNamePrefix", f"{out}/", "--soloType", "Droplet", "--soloCBwhitelist", str(wl), "--soloUMIlen",
+          "12", "--outSAMtype", "BAM", "Unsorted", "--outSAMunmapped", "Within", "--outFilterType", "BySJout",
+          "--outSAMattrRGline", "ID:lane1", "SM:s", ",", "ID:lane2", "SM:s", "--groupBases", "3000000"])
+    seen = {b"lane1": 0, b"lane2": 0}
+    for r in records(out / "Aligned.out.bam"):
+        ln, ncig, lseq = r[12], struct.unpack_from("<H", r, 16)[0], struct.unpack_from("<i", r, 20)[0]
+        name = r[36:36 + ln - 1]
+        aux = r[36 + ln + 4 * ncig + (lseq + 1) // 2 + lseq:]
+        rg = aux[aux.index(b"RGZ") + 3:].split(b"\0")[0]
+        assert rg == lane[name], name
+        seen[rg] += 1
+    assert min(seen.values()) > 0
+
+
 @pytest.mark.parametrize("case", ["se", "pe", "solo"])
 def test_unmapped_fastx(case, tmp_path):
     """--outReadsUnmapped Fastx: Unmapped.out.mate1/2, with the held reads of BySJout (pairs) and the barcode reads of
