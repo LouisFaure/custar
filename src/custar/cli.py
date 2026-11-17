@@ -21,11 +21,10 @@ custar options:
   --genomePacked        keep the genome as 2 bits per base on the GPU (4x less memory for it; the same results)
   --verbose             print the time of each step
 
-STAR options taken as they are:
-  {star}
+STAR's options, by the sections of STAR's parametersDefault
+({ignored_note}):
 
-STAR options ignored (CPU threads, temporary files, memory limits), or taken at their default only:
-  {ignored}
+{star}
 """
 
 # options of STAR that only tune the CPU run
@@ -123,11 +122,49 @@ def parse(argv: list[str]) -> tuple[dict, StarOptions]:
     return run, StarOptions(**kw)
 
 
+# the options of a run (custar.cli.parse), besides the StarOptions fields
+RUN_OPTIONS = {"genomeDir", "readFilesIn", "readFilesPrefix", "runMode", "inputBAMfile", "outFileNamePrefix",
+               "outSAMtype", "genomeFastaFiles", "genomeSAindexNbases", "genomeChrBinNbits", "genomeSAsparseD",
+               "genomeSuffixLengthMax", "limitSjdbInsertNsj", "genomeConsensusFile", "genomeChainFiles"}
+
+
+def option_sections() -> list[tuple[str, list[tuple[str, str]]]]:
+    """STAR's options by section: (name, "" when custar follows it, "*" when it has no effect, "default" when only
+    STAR's default value is supported)."""
+    from .star_options import SECTIONS
+
+    out = []
+    for title, names in SECTIONS:
+        rows = []
+        for n in names:
+            ig = IGNORED.get(n)
+            rows.append((n, "" if ig is None else ("*" if ig == "*" else "default")))
+        out.append((title, rows))
+    return out
+
+
+def help_text(width: int | None = None) -> str:
+    """What custar --help prints: STAR's options by section, wrapped to the terminal (at most 100 columns)."""
+    import shutil
+    import textwrap
+
+    width = width or min(100, shutil.get_terminal_size((100, 24)).columns)
+    blocks = []
+    for title, rows in option_sections():
+        words = [f"--{n}" + ("*" if m == "*" else "+" if m == "default" else "") for n, m in rows]
+        blocks.append(textwrap.fill(" ".join(words), width=width, initial_indent="    ", subsequent_indent="    ",
+                                    break_on_hyphens=False))
+        blocks[-1] = f"  {title}:\n" + blocks[-1]
+    note = "*: accepted, no effect on the output; +: STAR's default value only"
+    return USAGE.format(star="\n".join(blocks), ignored_note=note)
+
+
 def main(argv: list[str] | None = None) -> None:
+    """Run custar with a STAR command line (``argv``, the arguments after the program name; ``sys.argv`` when
+    None), as the ``custar`` command does."""
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] in ("-h", "--help"):
-        star = ", ".join(f"--{f}" for f in _fields())
-        print(USAGE.format(star=star, ignored=", ".join(f"--{k}" for k in IGNORED)))
+        print(help_text(), end="")
         return
     try:
         run, opt = parse(argv)

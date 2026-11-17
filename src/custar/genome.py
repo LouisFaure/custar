@@ -225,6 +225,10 @@ class Genome:
 
     @classmethod
     def load(cls, gdir: str | Path, packed: bool = False) -> Genome:
+        """Load a STAR genome directory (Genome, SA, SAindex, chromosomes, junctions) onto the GPU.
+
+        ``packed``: keep the genome as 2 bits per base (``--genomePacked``), decoded exactly by the kernels.
+        """
         import cupy as cp
 
         gdir = Path(gdir)
