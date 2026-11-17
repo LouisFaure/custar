@@ -1,0 +1,8 @@
+.ref/
+__pycache__/
+*.egg-info/
+.venv/
+tests/data/*
+!tests/data/README.md
+bench/
+docs/_build/
