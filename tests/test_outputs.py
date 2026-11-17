@@ -866,6 +866,34 @@ def test_groups_split_when_out_of_gpu_memory(tmp_path):
         assert (tmp_path / f).read_text() == (ref / f).read_text(), f
 
 
+def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, capsys):
+    """A kernel launch without room (CUDA's error, not CuPy's) splits the group too, in both passes of --twopassMode
+    Basic: the same 1st pass junctions, genome and output as STAR (align_batch fails on more than 4000 mates)."""
+    import cupy as cp
+
+    from custar import run
+    from custar.cli import main
+
+    real = run.align_batch
+
+    def align_batch(g, codes, offsets, lengths, *a, **k):
+        if lengths.size > 4000:
+            raise cp.cuda.driver.CUDADriverError(2)  # CUDA_ERROR_OUT_OF_MEMORY
+        return real(g, codes, offsets, lengths, *a, **k)
+
+    monkeypatch.setattr(run, "align_batch", align_batch)
+    gd, rd = need("star_chr19_dense", "star_2pass_pe")
+    main(["--genomeDir", str(gd), "--readFilesIn", str(DATA / "pe_1.fq"), str(DATA / "pe_2.fq"), "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--twopassMode", "Basic",
+          "--sjdbInsertSave", "All", "--groupBases", "3000000"])
+    assert capsys.readouterr().err.count("did not fit in GPU memory") >= 2  # (each pass)
+    for f in ["_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab", "_STARgenome/Genome", "_STARgenome/SA",
+              "_STARgenome/SAindex", "SJ.out.tab"]:
+        assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(rd / f), f
+
+
 @pytest.mark.parametrize("case", ["pe", "chimbam", "peov"])
 def test_stitching_in_chunks(case, tmp_path, monkeypatch):
     """Stitching in many chunks of reads (the room for transcripts of each chunk, then packed) gives STAR's output."""

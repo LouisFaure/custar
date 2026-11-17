@@ -141,14 +141,7 @@ def align_reads(
             whole = batch  # BySJout holds the reads with their barcode reads
             batch, bc = _split_mates(batch)
         t = time.perf_counter()
-        try:
-            al = align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, chim=chim and stage < 2)
-        except cp.cuda.memory.OutOfMemoryError as e:  # (nothing done for the batch yet: it can be split)
-            raise _TooBig from e
-        except cp.cuda.driver.CUDADriverError as e:  # a kernel launch without room for its local memory
-            if "OUT_OF_MEMORY" not in str(e):
-                raise
-            raise _TooBig from e
+        al = _align(g, batch, paired, opt, chim=chim and stage < 2)
         if verbose:
             cp.cuda.Device().synchronize()
         tm["align"] += time.perf_counter() - t
@@ -214,35 +207,7 @@ def align_reads(
     max_reads = [0]  # reads (pairs) aligned at once at most, 0: a whole group; set when a group does not fit
 
     def run_batch(batch, w, wq) -> None:
-        """process(batch), in pieces of at most max_reads reads (pairs together) once the GPU ran out of memory for a
-        group: the output is the same, the groups only smaller."""
-        k = 2 if two else 1
-        todo = [batch]
-        retried = False
-        while todo:
-            b = todo.pop()
-            n = len(b) // k
-            if max_reads[0] and n > max_reads[0]:  # (the pieces queued before the limit came down)
-                todo.extend(reversed(_pieces(b, -(-n // max_reads[0]), two)))
-                continue
-            try:
-                process(b, w, wq)
-                retried = False
-            except _TooBig:
-                cp.get_default_memory_pool().free_all_blocks()
-                if not retried:  # once more with the memory pool's free blocks given back
-                    retried = True
-                    todo.append(b)
-                    continue
-                retried = False
-                if n // 2 < MIN_PIECE_READS:
-                    raise MemoryError(f"custar: not enough GPU memory, even for {n} reads at a time (the index, "
-                                      "or the buffers, take it: see the GPU memory section of the docs)") from None
-                if max_reads[0] != n // 2:
-                    max_reads[0] = n // 2
-                    print(f"custar: a group of reads did not fit in GPU memory: aligning {max_reads[0]} reads at a "
-                          "time from here", file=sys.stderr)
-                todo.append(b)
+        _in_pieces(batch, two, lambda b: process(b, w, wq), max_reads)
 
     if opt.outSAMreadID not in ("Standard", "Number"):
         raise ValueError("--outSAMreadID: Standard or Number")
@@ -478,18 +443,73 @@ class _TooBig(Exception):
     """A group of reads did not fit in GPU memory (before anything was written for it)."""
 
 
+def _align(g, batch, paired: bool, opt, **kw):
+    """align_batch on a batch, the GPU running out of memory raised as _TooBig (nothing done for the batch yet: it
+    can be split)."""
+    import cupy as cp
+
+    try:
+        return align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, **kw)
+    except cp.cuda.memory.OutOfMemoryError as e:
+        raise _TooBig from e
+    except cp.cuda.driver.CUDADriverError as e:  # a kernel launch without room for its local memory
+        if "OUT_OF_MEMORY" not in str(e):
+            raise
+        raise _TooBig from e
+
+
+def _in_pieces(batch, two: bool, work, max_reads: list) -> None:
+    """work(batch), in pieces of at most max_reads[0] reads (pairs together; two: the batch's mates alternate) once
+    work raised _TooBig: the output is the same, the groups only smaller. The pieces wait in host memory and go to
+    the GPU one at a time."""
+    import gc
+
+    import cupy as cp
+
+    k = 2 if two else 1
+    todo = [batch]
+    del batch
+    retried = False
+    while todo:
+        b = todo.pop()
+        if isinstance(b, dict):  # a piece
+            (b,) = _held_batches([b], two, 1 << 62)
+        n = len(b) // k
+        if max_reads[0] and n > max_reads[0]:  # (the pieces queued before the limit came down)
+            todo.extend(reversed(_pieces(b, -(-n // max_reads[0]), two)))
+            continue
+        try:
+            work(b)
+            retried = False
+            continue
+        except _TooBig:
+            pass
+        # out of the handler, the failed attempt's arrays are gone with its traceback: their blocks can go back
+        gc.collect()
+        cp.get_default_memory_pool().free_all_blocks()
+        if not retried:  # once more with the memory pool's free blocks given back
+            retried = True
+            todo.append(b)
+            continue
+        retried = False
+        if n // 2 < MIN_PIECE_READS:
+            raise MemoryError(f"custar: not enough GPU memory, even for {n} reads at a time (the index, "
+                              "or the buffers, take it: see the GPU memory section of the docs)")
+        if max_reads[0] != n // 2:
+            max_reads[0] = n // 2
+            print(f"custar: a group of reads did not fit in GPU memory: aligning {max_reads[0]} reads at a "
+                  "time from here", file=sys.stderr)
+        todo.append(b)
+
+
 def _pieces(batch, k: int, pairs: bool) -> list:
-    """The batch as k batches of consecutive reads (pairs together), with their read indices."""
+    """The batch as k pieces of consecutive reads (pairs together), in host memory, with their read indices."""
     import cupy as cp
 
     n = len(batch) // (2 if pairs else 1)
     edges = [n * i // k for i in range(k + 1)]
-    out = []
-    for a, b in zip(edges[:-1], edges[1:], strict=True):
-        if b > a:
-            sub = _subset(batch, cp.arange(a, b, dtype=cp.int64), pairs)
-            out.extend(_held_batches([sub], pairs, 1 << 62))
-    return out
+    return [_subset(batch, cp.arange(a, b, dtype=cp.int64), pairs)
+            for a, b in zip(edges[:-1], edges[1:], strict=True) if b > a]
 
 
 def _subset(batch, reads, paired: bool) -> dict:
@@ -610,14 +630,19 @@ def _two_pass_insert(g, r1, r2, opt, group_bases, out_prefix, solo_mode: bool = 
     sjs = []
     # --twopass1readsN: the reads of the 1st pass (uint in STAR: -1 for all), at most --readMapNumber
     n1 = [x for x in (opt.twopass1readsN, opt.readMapNumber) if x >= 0]
-    for batch in _limit(_read_files(r1, r2, group_bases, sam_in), min(n1) if n1 else -1,
-                        r2 is not None or sam_in == "PE"):  # (counted in pairs for STARsolo too)
+    two = r2 is not None or sam_in == "PE"  # (counted in pairs for STARsolo too)
+
+    def work(batch):
         if solo_mode:
             batch = _split_mates(batch)[0]
-        al = align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt)
+        al = _align(g, batch, paired, opt)
         stats.add(al)
         sjs.append(read_junctions(al))
-        del al, batch
+
+    max_reads = [0]
+    for batch in _limit(_read_files(r1, r2, group_bases, sam_in), min(n1) if n1 else -1, two):
+        _in_pieces(batch, two, work, max_reads)
+        del batch
     gh = g.host_view()
     d1 = Path(f"{out_prefix}_STARpass1")
     d1.mkdir(parents=True, exist_ok=True)
