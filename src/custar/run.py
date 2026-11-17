@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import sys
 import time
 from contextlib import ExitStack
@@ -60,6 +63,9 @@ def align_reads(
     t0 = time.perf_counter()
     sam_in = _sam_input(opt)
     two = r2 is not None or sam_in == "PE"  # two mates per read in the input
+    spool = None
+    if opt.twopassMode == "Basic":  # the reads are read twice: pipes, standard input and URLs copied once first
+        r1, r2, spool = _spool_inputs(r1, r2, Path(f"{out_prefix}_STARtmp"))
     groups = _read_files(r1, r2, group_bases, sam_in)
     # (STARsolo reads both files as pairs, then aligns the first alone)
     g = genome if isinstance(genome, Genome) else Genome.load(genome, packed=genome_packed)
@@ -135,7 +141,10 @@ def align_reads(
             whole = batch  # BySJout holds the reads with their barcode reads
             batch, bc = _split_mates(batch)
         t = time.perf_counter()
-        al = align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, chim=chim and stage < 2)
+        try:
+            al = align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, chim=chim and stage < 2)
+        except cp.cuda.memory.OutOfMemoryError as e:  # (nothing done for the batch yet: it can be split)
+            raise _TooBig from e
         if verbose:
             cp.cuda.Device().synchronize()
         tm["align"] += time.perf_counter() - t
@@ -197,6 +206,39 @@ def align_reads(
             solo.add(al, bc, nTr, ts.allow if ts is not None else 3)
         tm["stats"] += time.perf_counter() - t
         n_reads += len(al.reads)
+
+    max_reads = [0]  # reads (pairs) aligned at once at most, 0: a whole group; set when a group does not fit
+
+    def run_batch(batch, w, wq) -> None:
+        """process(batch), in pieces of at most max_reads reads (pairs together) once the GPU ran out of memory for a
+        group: the output is the same, the groups only smaller."""
+        k = 2 if two else 1
+        todo = [batch]
+        retried = False
+        while todo:
+            b = todo.pop()
+            n = len(b) // k
+            if max_reads[0] and n > max_reads[0]:  # (the pieces queued before the limit came down)
+                todo.extend(reversed(_pieces(b, -(-n // max_reads[0]), two)))
+                continue
+            try:
+                process(b, w, wq)
+                retried = False
+            except _TooBig:
+                cp.get_default_memory_pool().free_all_blocks()
+                if not retried:  # once more with the memory pool's free blocks given back
+                    retried = True
+                    todo.append(b)
+                    continue
+                retried = False
+                if n // 2 < MIN_PIECE_READS:
+                    raise MemoryError(f"custar: not enough GPU memory, even for {n} reads at a time (the index, "
+                                      "or the buffers, take it: see the GPU memory section of the docs)") from None
+                if max_reads[0] != n // 2:
+                    max_reads[0] = n // 2
+                    print(f"custar: a group of reads did not fit in GPU memory: aligning {max_reads[0]} reads at a "
+                          "time from here", file=sys.stderr)
+                todo.append(b)
 
     if opt.outSAMreadID not in ("Standard", "Number"):
         raise ValueError("--outSAMreadID: Standard or Number")
@@ -277,7 +319,7 @@ def align_reads(
                 batch.name_lengths = trim_names(batch.names, batch.name_offsets, batch.name_lengths, sep)
             if opt.outQSconversionAdd:
                 _convert_quals(batch, opt.outQSconversionAdd, every=2 if solo is not None else 1)
-            process(batch, w, wq)
+            run_batch(batch, w, wq)
             del batch
         if by_sj:
             # stage 2: the novel junctions that pass the filters of SJ.out.tab, then the held reads again
@@ -292,7 +334,7 @@ def align_reads(
             prepare(g, opt, stage=2, novel=novel_dev)
             stage = 2
             for batch in _held_batches(held, paired or solo is not None, group_bases):
-                process(batch, w, wq)
+                run_batch(batch, w, wq)
             held.clear()
         if cj is not None and 1 in opt.chimOutJunctionFormat:  # Stats::writeLines
             cj.write(f"# 2.7.2a   {command_line}\n# Nreads {stats['readN']}\tNreadsUnique {stats['mappedReadsU']}\t"
@@ -324,6 +366,8 @@ def align_reads(
     summary = {"reads": n_reads, "load_s": t_load, "total_s": time.perf_counter() - t0, **tm}
     if solo is not None:
         summary["solo_init"] = t_solo_init
+    if spool is not None:
+        shutil.rmtree(spool, ignore_errors=True)
     if verbose:  # (STAR's log goes to Log.std.out when an output takes the standard output)
         print(summary, file=sys.stdout if opt.outStd == "Log" else sys.stderr)
     return summary
@@ -421,6 +465,27 @@ def _number_names(batch, paired: bool) -> None:
     batch.names = buf.reshape(-1)
     batch.name_offsets = cp.repeat(off, k)
     batch.name_lengths = cp.repeat(nd, k)
+
+
+MIN_PIECE_READS = 1000  # smaller pieces of a group save no GPU memory that matters
+
+
+class _TooBig(Exception):
+    """A group of reads did not fit in GPU memory (before anything was written for it)."""
+
+
+def _pieces(batch, k: int, pairs: bool) -> list:
+    """The batch as k batches of consecutive reads (pairs together), with their read indices."""
+    import cupy as cp
+
+    n = len(batch) // (2 if pairs else 1)
+    edges = [n * i // k for i in range(k + 1)]
+    out = []
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        if b > a:
+            sub = _subset(batch, cp.arange(a, b, dtype=cp.int64), pairs)
+            out.extend(_held_batches([sub], pairs, 1 << 62))
+    return out
 
 
 def _subset(batch, reads, paired: bool) -> dict:
@@ -612,6 +677,56 @@ def _sam_input(opt) -> str | None:
     if t[0] == "SAM" and len(t) == 2 and t[1] in ("SE", "PE"):
         return t[1]
     raise ValueError("--readFilesType: Fastx, or SAM SE / SAM PE")
+
+
+def _rereadable(path: str) -> bool:
+    """A regular file (read again from the start for the 2nd pass); not a pipe, standard input or a URL."""
+    if path == "-" or path.startswith(("http://", "https://", "ftp://")):
+        return False
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return True  # (the reader reports a missing file)
+
+
+def _spool_inputs(r1, r2, tmp: Path):
+    """--twopassMode Basic reads the input twice: the files that cannot be read again (pipes, standard input,
+    http/https/ftp URLs) copied as they are (compressed or not) into tmp; the new r1, r2, and tmp when used."""
+    import urllib.request
+
+    used = False
+
+    def one(path: str, k: int) -> str:
+        nonlocal used
+        if _rereadable(path):
+            return path
+        used = True
+        tmp.mkdir(parents=True, exist_ok=True)
+        out = tmp / f"reads{k}"
+        if path == "-":
+            src = sys.stdin.buffer
+        elif path.startswith(("http://", "https://", "ftp://")):
+            src = urllib.request.urlopen(path, timeout=300)  # noqa: S310  (the schemes are checked above)
+        else:
+            src = open(path, "rb")  # noqa: SIM115  (closed below)
+        with open(out, "wb") as fo:
+            shutil.copyfileobj(src, fo, 1 << 22)
+        if src is not sys.stdin.buffer:
+            src.close()
+        return str(out)
+
+    k = 0
+    lists = []
+    for r in (r1, r2):
+        if r is None:
+            lists.append(None)
+            continue
+        names = []
+        for x in str(r).split(","):
+            names.append(one(x, k))
+            k += 1
+        lists.append(",".join(names))
+    return lists[0], lists[1], tmp if used else None
 
 
 def _read_files(r1, r2, group_bases: int, sam_in: str | None = None):

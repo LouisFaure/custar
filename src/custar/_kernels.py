@@ -106,8 +106,33 @@ def module():
     return cp.RawModule(code=source(), options=("-std=c++17", "--fmad=false"), name_expressions=None)
 
 
+class _Kernel:
+    """A kernel of the module. A launch can fail for want of memory when CUDA must grow the local memory it reserves
+    for the kernel (for every thread the GPU holds) while CuPy's pool keeps freed blocks: the pool's free blocks are
+    then given back and the launch tried again."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def __getattr__(self, name):
+        return getattr(self.f, name)
+
+    def __call__(self, *args, **kw):
+        import cupy as cp
+        from cupy_backends.cuda.api import driver
+
+        try:
+            return self.f(*args, **kw)
+        except driver.CUDADriverError as e:
+            if "OUT_OF_MEMORY" not in str(e):
+                raise
+            cp.get_default_memory_pool().free_all_blocks()
+            return self.f(*args, **kw)
+
+
+@cache
 def kernel(name: str):
-    return module().get_function(name)
+    return _Kernel(module().get_function(name))
 
 
 def _set_const(name: str, rec: np.ndarray) -> None:
