@@ -233,10 +233,11 @@ def _sorted_windows(WC, wcoff, nW, read_of_win, waoff):
     return local[order].astype(cp.uint32)
 
 
-def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
-    """stitch_windows on every window with aligns; windows over TR_CAP transcripts run again with room for
-    alignTranscriptsPerWindowNmax; windows of pairs that recorded a transcript through maxScoreMate run again
-    with the maxScoreMate of the windows before them."""
+def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, read_range=None):
+    """stitch_windows on every window with aligns (of the reads in read_range = (a, b) when given); windows over
+    TR_CAP transcripts run again with room for alignTranscriptsPerWindowNmax; windows of pairs that recorded a
+    transcript through maxScoreMate run again with the maxScoreMate of the windows before them. The transcripts are
+    then packed (_compact)."""
     import cupy as cp
 
     n = len(reads)
@@ -245,6 +246,8 @@ def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
     # windows of reads that kept their windows (nW2 > 0), with aligns
     read_of_win = cp.repeat(cp.arange(n, dtype=cp.uint32), nW.astype(cp.int64))
     live = (ws[:, 0] > 0) & (nW2[read_of_win] > 0)
+    if read_range is not None:
+        live &= (read_of_win >= read_range[0]) & (read_of_win < read_range[1])
     wins = cp.flatnonzero(live).astype(cp.uint32)
     nj = int(wins.size)
     win_job = cp.full(max(nwin, 1), -1, dtype=cp.int32)
@@ -442,7 +445,83 @@ def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
             heavy_run(rows[new])
     else:
         raise RuntimeError("stitching did not settle")
-    return jobs, win_job, outs, Slots(buffers, slotptr, idxptr, caps)
+    slots = _compact(nj, outs, slotptr, idxptr, tr_bytes)
+    buffers.clear()  # (the room for transcripts, now packed)
+    heavy_states.clear()
+    return jobs, win_job, outs, slots
+
+
+def _compact(nj: int, outs, slotptr, idxptr, tr_bytes: int) -> Slots:
+    """The transcripts of the jobs packed in their order (the room for the most a window could take given back);
+    their order indices become 0, 1, ..."""
+    import cupy as cp
+
+    ntr = outs[:nj, 0].astype(cp.int64)
+    off = cp.cumsum(ntr) - ntr
+    total = int(ntr.sum()) if nj else 0
+    tr_part = total * tr_bytes
+    buf = cp.empty(max(tr_part + 4 * total, 8), dtype=cp.uint8)
+    if total:
+        tjob = cp.repeat(cp.arange(nj, dtype=cp.uint32), ntr)
+        K.kernel("compact_slots")(_grid(total), (BLOCK,), (np.int64(total), tjob, off.astype(cp.uint64), slotptr,
+                                                          idxptr, np.uint64(tr_bytes), buf, np.uint64(tr_part)))
+    base = buf.data.ptr
+    sp = cp.zeros(max(nj, 1), dtype=cp.uint64)
+    ip = cp.zeros(max(nj, 1), dtype=cp.uint64)
+    sp[:nj] = cp.uint64(base) + off.astype(cp.uint64) * cp.uint64(tr_bytes)
+    ip[:nj] = cp.uint64(base + tr_part) + off.astype(cp.uint64) * cp.uint64(4)
+    return Slots([buf], sp, ip, ntr.astype(cp.uint32))
+
+
+STITCH_CHUNK_BYTES = 2 << 30  # room for transcripts reserved at once in stitching (then packed)
+
+
+def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
+    """stitch() on chunks of reads (all the windows of a read in one) that each reserve at most STITCH_CHUNK_BYTES of
+    room for transcripts, their packed transcripts put together: the same result, the GPU memory of the room for
+    one chunk only."""
+    import cupy as cp
+
+    n = len(reads)
+    nwin = int(waoff[-1])
+    ws = WS.view(cp.uint32).reshape(-1, WINSTATE_BYTES // 4)[:nwin]
+    read_of_win = cp.repeat(cp.arange(n, dtype=cp.uint32), nW.astype(cp.int64))
+    live = (ws[:, 0] > 0) & (nW2[read_of_win] > 0)
+    nwa = ws[:, 0].astype(cp.int64)
+    cap = cp.where(nwa <= 4, TR_CAPS[0], cp.where(nwa <= 12, TR_CAPS[1], opt.alignTranscriptsPerWindowNmax))
+    room = cp.where(live, cp.minimum(cap, opt.alignTranscriptsPerWindowNmax), 0) * _tr_bytes()
+    per_read = cp.zeros(n, dtype=cp.int64)
+    if nwin:
+        cp.add.at(per_read, read_of_win.astype(cp.int64), room)
+    cum = cp.cumsum(per_read).get() if n else np.zeros(0, np.int64)
+    if not n or cum[-1] <= STITCH_CHUNK_BYTES:
+        return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt)
+    edges = [0]
+    while edges[-1] < n:
+        a = edges[-1]
+        z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + STITCH_CHUNK_BYTES, side="right"))
+        edges.append(min(max(z, a + 1), n))
+    jobs_l, outs_l, sp_l, ip_l, caps_l, bufs = [], [], [], [], [], []
+    win_job = cp.full(max(nwin, 1), -1, dtype=cp.int32)
+    nj = 0
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        j, wj, o, sl = stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(a, b))
+        m = int(cp.count_nonzero(wj >= 0))
+        if m:
+            win_job = cp.where(wj >= 0, wj + nj, win_job).astype(cp.int32)
+            jobs_l.append(j[:m])
+            outs_l.append(o[:m])
+            sp_l.append(sl.slotptr[:m])
+            ip_l.append(sl.idxptr[:m])
+            caps_l.append(sl.caps[:m])
+            bufs += sl.buffers
+            nj += m
+        del j, wj, o, sl
+    if not nj:
+        return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(0, 0))
+
+    cat = cp.concatenate
+    return cat(jobs_l), win_job, cat(outs_l), Slots(bufs, cat(sp_l), cat(ip_l), cat(caps_l))
 
 
 def _children(j, depth, key, nwa):
@@ -536,7 +615,7 @@ def _map(reads: Reads, g: Genome, opt: StarOptions) -> SimpleNamespace:
     PC, pcoff, seeds = seed(reads, opt)
     WC, waoff, nW, nW2, WA, WS, wapos = windows(reads, PC, pcoff, seeds, g, opt)
     del PC
-    jobs, win_job, outs, slots = stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt)
+    jobs, win_job, outs, slots = stitch_chunked(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt)
     del WA
     res = select(reads, seeds, nW2, waoff, win_job, outs, slots)
     return SimpleNamespace(reads=reads, seeds=seeds, nW2=nW2, waoff=waoff, win_job=win_job, outs=outs, slots=slots,

@@ -827,3 +827,32 @@ def test_groups_split_when_out_of_gpu_memory(tmp_path):
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:
         assert (tmp_path / f).read_text() == (ref / f).read_text(), f
+
+
+@pytest.mark.parametrize("case", ["pe", "chimbam", "peov"])
+def test_stitching_in_chunks(case, tmp_path, monkeypatch):
+    """Stitching in many chunks of reads (the room for transcripts of each chunk, then packed) gives STAR's output."""
+    from custar import align
+    from custar.cli import main
+
+    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 16 << 20)  # a few chunks a group
+    if case == "pe":
+        reads, ref, opts = ["pe_1.fq", "pe_2.fq"], "oracle_pe_dense", ["--outSAMtype", "BAM", "Unsorted"]
+    elif case == "chimbam":
+        reads, ref = ["pechim_1.fq", "pechim_2.fq"], "star_chimbam_pe"
+        opts = ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within", "--quantMode",
+                "GeneCounts", "--chimOutType", "WithinBAM", "HardClip", "Junctions", "--outSAMattributes", "NH", "HI",
+                "AS", "nM", "ch", *ARRIBA.split()]
+    else:
+        reads, ref = ["pechim_1.fq", "pechim_2.fq"], "star_peov_pechim"
+        opts = ["--outSAMtype", "BAM", "Unsorted", "--peOverlapNbasesMin", "12", "--peOverlapMMp", "0.1",
+                "--outSAMunmapped", "Within", "--outSAMattributes", "All"]
+    gdir, rd = need("star_chr19_dense", ref)
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", *opts])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        if (rd / f).exists() and (tmp_path / f).exists():
+            assert records(tmp_path / f) == records(rd / f), f
+    for f in ["SJ.out.tab", "Chimeric.out.junction"]:
+        if (rd / f).exists():
+            assert (tmp_path / f).read_text() == (rd / f).read_text(), f

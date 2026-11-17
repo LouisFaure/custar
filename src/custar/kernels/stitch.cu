@@ -1225,3 +1225,18 @@ extern "C" __global__ void mate_prefix(const u64* job_start, int nreads, const W
         cur1 = max_(cur1, outs[j].leafMax[1]);
     }
 }
+
+// The transcripts of the window jobs packed in their order (idxptr), tr bytes each: transcript t of all, of job
+// tjob[t] (its first at off[j]), to out + t * trb; their order becomes 0, 1, ... (at out + idx_base)
+extern "C" __global__ void compact_slots(long long total, const u32* tjob, const u64* off, const u64* slotptr,
+                                         const u64* idxptr, u64 trb, u8* out, u64 idx_base) {
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= total) return;
+    u32 j = tjob[t];
+    u64 i = (u64)t - off[j];
+    const u32* idx = (const u32*)idxptr[j];
+    const u64* src = (const u64*)(slotptr[j] + (u64)idx[i] * trb);
+    u64* dst = (u64*)(out + (u64)t * trb);
+    for (u64 w = 0; w < trb / 8; w++) dst[w] = src[w];
+    ((u32*)(out + idx_base))[t] = (u32)i;
+}
