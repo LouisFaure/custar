@@ -233,11 +233,11 @@ def _sorted_windows(WC, wcoff, nW, read_of_win, waoff):
     return local[order].astype(cp.uint32)
 
 
-def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, read_range=None):
+def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, read_range=None, compact=True):
     """stitch_windows on every window with aligns (of the reads in read_range = (a, b) when given); windows over
     TR_CAP transcripts run again with room for alignTranscriptsPerWindowNmax; windows of pairs that recorded a
-    transcript through maxScoreMate run again with the maxScoreMate of the windows before them. The transcripts are
-    then packed (_compact)."""
+    transcript through maxScoreMate run again with the maxScoreMate of the windows before them. With compact, the
+    transcripts are then packed (_compact): less memory to hold, but a copy of them while packing."""
     import cupy as cp
 
     n = len(reads)
@@ -331,8 +331,8 @@ def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, re
             if DEBUG.get("sub"):
                 DEBUG["sub"].append(int(jj.size))
             nxt = []
-            for a in range(0, int(jj.size), SUB_SLICE):  # SUB_SLICE jobs at a time, each with a pool of SUB_POOL
-                sj, sd, sk = jj[a : a + SUB_SLICE], dd[a : a + SUB_SLICE], kk[a : a + SUB_SLICE]
+            for a, b in _sub_slices(nwa[jj], FRAME_BYTES):  # at most SUB_SLICE jobs, and the stitching budget
+                sj, sd, sk = jj[a:b], dd[a:b], kk[a:b]
                 ns = int(sj.size)
                 sub = cp.empty((ns, 4), dtype=cp.uint32)
                 sub[:, 0] = sj.astype(cp.uint32)
@@ -445,9 +445,11 @@ def stitch(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions, re
             heavy_run(rows[new])
     else:
         raise RuntimeError("stitching did not settle")
+    heavy_states.clear()  # (the leaves of the heavy windows, all committed)
+    if not compact:
+        return jobs, win_job, outs, Slots(buffers, slotptr, idxptr, caps)
     slots = _compact(nj, outs, slotptr, idxptr, tr_bytes)
     buffers.clear()  # (the room for transcripts, now packed)
-    heavy_states.clear()
     return jobs, win_job, outs, slots
 
 
@@ -484,7 +486,9 @@ def _stitch_budget() -> int:
         return STITCH_CHUNK_BYTES
     pool = cp.get_default_memory_pool()
     free = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
-    return max(int(free * STITCH_FREE_SHARE), 1 << 30)
+    if pool.get_limit():  # (a pool capped below the GPU)
+        free = min(free, pool.get_limit() - pool.used_bytes())
+    return max(int(free * STITCH_FREE_SHARE), 1 << 28)
 
 
 def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
@@ -507,8 +511,8 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
         cp.add.at(per_read, read_of_win.astype(cp.int64), room)
     cum = cp.cumsum(per_read).get() if n else np.zeros(0, np.int64)
     budget = _stitch_budget()
-    if not n or cum[-1] <= budget:
-        return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt)
+    if not n or cum[-1] <= budget:  # one chunk: nothing to gain from packing
+        return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, compact=False)
     edges = [0]
     while edges[-1] < n:
         a = edges[-1]
@@ -535,6 +539,26 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
 
     cat = cp.concatenate
     return cat(jobs_l), win_job, cat(outs_l), Slots(bufs, cat(sp_l), cat(ip_l), cat(caps_l))
+
+
+def _sub_slices(na, frame_bytes: int) -> list:
+    """The launches of stitch_subtrees over jobs whose windows have na aligns: (start, end) of at most SUB_SLICE jobs
+    whose GPU memory (DFS scratch, leaf pool, branches left, the leaves packed) stays within the stitching budget.
+    A heavy window can make a million jobs, each with the scratch of all its aligns: the memory of a launch does not
+    shrink with the group's reads."""
+    import cupy as cp
+
+    n = int(na.size)
+    per = na.astype(cp.int64) * (WINA_BYTES + frame_bytes) + frame_bytes + 2 * SUB_POOL * 16 + 52 * 16 + 64
+    cum = cp.cumsum(per).get()
+    budget = _stitch_budget()
+    out, a = [], 0
+    while a < n:
+        b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
+        b = min(max(b, a + 1), a + SUB_SLICE, n)
+        out.append((a, b))
+        a = b
+    return out
 
 
 def _children(j, depth, key, nwa):
@@ -811,16 +835,38 @@ def chim_bytes() -> int:
 def chimeric_mult(reads: Reads, res, nW2, waoff, win_job, outs, slots: Slots, skip=None, merged: bool = False):
     """chimericDetectionMult (--chimMultimapNmax > 0) for every read: the chimeric reads, their ChimMRec records
     (chimN per read, one after the other) and the offset of each read's first record. skip: reads not to look at;
-    merged: the reads are merged mates (chimericDetectionPEmerged: no gate on their own score)."""
+    merged: the reads are merged mates (chimericDetectionPEmerged: no gate on their own score). The pairs of
+    transcripts are sifted in parallel first (chim_mult_pairs), then each read's scan runs over the pairs left."""
     import cupy as cp
 
     n = len(reads)
-    count = cp.zeros(n, dtype=cp.uint32)
+    skip = skip if skip is not None else 0
+    ntr = cp.zeros(max(n, 1), dtype=cp.uint32)
+    mnc = cp.zeros(max(n, 1), dtype=cp.int32)
+    K.kernel("chim_mult_ntr")(_grid(n), (BLOCK,), (np.int32(n), res, nW2, waoff, win_job, outs, slots.slotptr,
+                                                   reads.rlen0, reads.rlen1, skip, np.int32(merged), ntr, mnc))
+    tr_off = _scan(ntr[:n])
+    nf = int(tr_off[-1])
+    m = max(nf, 1)
+    ftr, fro = cp.empty(m, cp.uint64), cp.empty(2 * m, cp.uint64)
+    fread, fstr, fsc, fok = cp.empty(m, cp.uint32), cp.empty(m, cp.uint32), cp.empty(m, cp.int32), cp.empty(m, cp.uint8)
+    K.kernel("chim_mult_flat")(_grid(n), (BLOCK,), (np.int32(n), tr_off, nW2, waoff, win_job, outs, slots.slotptr,
+                                                    slots.idxptr, reads.Lread, reads.rlen0, reads.rlen1, ftr, fread,
+                                                    fro, fstr, fsc, fok))
+    pairs = K.kernel("chim_mult_pairs")
+    ccount = cp.zeros(m, dtype=cp.uint32)
+    gate = (fro, fstr, fsc, fok, reads.rlen0, reads.rlen1, mnc)
+    pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), tr_off, fread, *gate, ccount, 0, 0))
+    coff = _scan(ccount[:nf])
+    cq = cp.empty(max(int(coff[-1]), 1), dtype=cp.uint32)
+    pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), tr_off, fread, *gate, ccount, coff, cq))
+    del ccount, fread, fok
+    count = cp.zeros(max(n, 1), dtype=cp.uint32)
     k = K.kernel("chim_mult")
-    common = (res, nW2, waoff, win_job, outs, slots.slotptr, slots.idxptr, reads.R0, reads.R2, reads.roff,
-              reads.Lread, reads.rlen0, reads.rlen1, skip if skip is not None else 0, np.int32(merged))
+    common = (tr_off, ftr, fro, fstr, fsc, coff, cq, mnc, reads.R0, reads.R2, reads.roff, reads.Lread, reads.rlen0,
+              reads.rlen1, np.int32(merged))
     k(_grid(n), (BLOCK,), (np.int32(n), 0, *common, count, 0, 0))
-    cand = cp.flatnonzero(count).astype(cp.uint32)
+    cand = cp.flatnonzero(count[:n]).astype(cp.uint32)
     rec_off = _scan(count[cand].astype(cp.uint64))
     size = _sizeof("chim_mult_sizes")
     recs = cp.empty(max(int(rec_off[-1]), 1) * size, dtype=cp.uint8)

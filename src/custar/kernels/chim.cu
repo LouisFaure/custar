@@ -324,7 +324,7 @@ __device__ __forceinline__ bool seg_check(const Tr& a) {
     return a.rLength >= par.chimSegmentMin && a.intronMotifs[0] == 0;
 }
 
-__device__ int chimericAlignScore(const Tr& a1, const Seg& s1, const Tr& a2, const Seg& s2, const u64* readLength) {
+__device__ int chimericAlignScore(int m1, const Seg& s1, int m2, const Seg& s2, const u64* readLength) {
     u64 chimOverlap = s2.roS > s1.roS ? (s2.roS > s1.roE ? 0 : s1.roE - s2.roS + 1)
                                       : (s2.roE < s1.roS ? 0 : s2.roE - s1.roS + 1);
     bool diffMates = (s1.roE < readLength[0] && s2.roS >= readLength[0]) ||
@@ -333,7 +333,7 @@ __device__ int chimericAlignScore(const Tr& a1, const Seg& s1, const Tr& a2, con
     if (s1.roE > segMin + s1.roS + chimOverlap && s2.roE > segMin + s2.roS + chimOverlap &&
         (diffMates || ((s1.roE + par.chimSegmentReadGapMax + 1) >= s2.roS &&
                        (s2.roE + par.chimSegmentReadGapMax + 1) >= s1.roS)))
-        return a1.maxScore + a2.maxScore - (int)chimOverlap;
+        return m1 + m2 - (int)chimOverlap;
     return 0;
 }
 
@@ -450,65 +450,149 @@ __device__ bool chim_align(const Tr& t1, const Seg& s1, const Tr& t2, const Seg&
     return true;
 }
 
-// The scan of chimericDetectionMult over the pairs of aligns. pass 0: the final chimScoreBest; pass 1: chimN, the
-// alignments within multimapScoreRange of `best`; pass 2: write them to out
-__device__ u32 chim_mult_scan(int pass, int best, const ReadRes& r, u32 t, u32 nW, const u64* waoff,
-                              const int* win_job, const WinOut* wouts, const u64* slotptr, const u64* idxptr,
-                              const u8* R0, const u8* R2, u64 Lread, const u64* readLength, int maxNonChim,
-                              int& chimScoreBest, ChimMRec* out) {
-    int maxPossible = (int)(readLength[0] + readLength[1]);
+// chimericDetectionMult in steps, so that a read with thousands of transcripts does not hold one thread through all
+// their pairs (STAR's scan, over the windows before wEnd, of every pair p < q of their transcripts in order):
+//   chim_mult_ntr    a thread per read: the reads looked at, their transcripts in the scan (ntr) and maxNonChim
+//   chim_mult_flat   a thread per read: its transcripts in the scan's order, and their segments
+//   chim_mult_pairs  a warp per transcript p: the q after it whose pair passes the gates that do not depend on the
+//                    scan's running chimScoreBest, in order (counted, then written)
+//   chim_mult        a thread per read: STAR's scan over those pairs only. The others do nothing in STAR's scan, so
+//                    the running chimScoreBest and the records are the same.
+
+// chimericDetection's gate: the reads looked at, and their maxNonChim (trBest->maxScore)
+__device__ bool chim_mult_looked(const ReadRes& r, u32 t, const u64* slotptr, const u8* skip, int merged,
+                                 u64 readLength0, u64 readLength1, int& maxNonChim) {
+    // trBest->maxScore <= readLength[0] + readLength[1] - chimNonchimScoreDropMin; the merged mates
+    // (chimericDetectionPEmerged) are gated on the pair's alignments, by the caller
+    if (!(r.nW > 0 && r.best.job != 0xFFFFFFFFu && !(skip && skip[t]))) return false;
+    maxNonChim = ((const Tr*)slotptr[r.best.job])[r.best.slot].maxScore;
+    return merged || maxNonChim <= (int)(readLength0 + readLength1) - (int)par.chimNonchimScoreDropMin;
+}
+
+// the windows with transcripts, as select_reads walks them: those before wEnd with a job and transcripts
+__device__ u32 chim_mult_wend(u32 t, u32 nW, const u64* waoff, const int* win_job, const WinOut* wouts, u64& trN) {
+    trN = 0;
+    for (u32 iW = 0; iW < nW; iW++) {
+        int j = win_job[waoff[t] + iW];
+        if (j < 0 || wouts[j].nWinTr == 0) continue;
+        if (trN + par.alignTranscriptsPerWindowNmax >= par.alignTranscriptsPerReadNmax) return iW;
+        trN += wouts[j].nWinTr;
+    }
+    return nW;
+}
+
+extern "C" __global__ void chim_mult_ntr(int n, const ReadRes* res, const u32* nWin, const u64* waoff,
+                                         const int* win_job, const WinOut* wouts, const u64* slotptr,
+                                         const u32* rlen0, const u32* rlen1, const u8* skip, int merged, u32* ntr,
+                                         int* mnc) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    int maxNonChim = 0;
+    u64 trN = 0;
+    if (chim_mult_looked(res[t], t, slotptr, skip, merged, rlen0[t], rlen1[t], maxNonChim))
+        chim_mult_wend(t, nWin[t], waoff, win_job, wouts, trN);
+    ntr[t] = (u32)trN;
+    mnc[t] = maxNonChim;
+}
+
+extern "C" __global__ void chim_mult_flat(int n, const u64* tr_off, const u32* nWin, const u64* waoff,
+                                          const int* win_job, const WinOut* wouts, const u64* slotptr,
+                                          const u64* idxptr, const u32* Lreads, const u32* rlen0, const u32* rlen1,
+                                          u64* ftr, u32* fread, u64* fro, u32* fstr, int* fsc, u8* fok) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n || tr_off[t] == tr_off[t + 1]) return;
+    u64 readLength[2] = {rlen0[t], rlen1[t]};
+    u64 trN, f = tr_off[t];
+    u32 wEnd = chim_mult_wend(t, nWin[t], waoff, win_job, wouts, trN);
+    for (u32 iW = 0; iW < wEnd; iW++) {
+        int jj = win_job[waoff[t] + iW];
+        if (jj < 0 || wouts[jj].nWinTr == 0) continue;
+        const Tr* sl = (const Tr*)slotptr[jj];
+        const u32* ix = (const u32*)idxptr[jj];
+        for (u32 iA = 0; iA < wouts[jj].nWinTr; iA++, f++) {
+            const Tr& a = sl[ix[iA]];
+            Seg sg;
+            make_seg(a, Lreads[t], readLength, sg);
+            ftr[f] = (u64)&a;
+            fread[f] = (u32)t;
+            fro[2 * f] = sg.roS;
+            fro[2 * f + 1] = sg.roE;
+            fstr[f] = sg.str;
+            fsc[f] = a.maxScore;
+            fok[f] = seg_check(a);
+        }
+    }
+}
+
+__device__ __forceinline__ Seg seg_at(u64 f, const u64* fro, const u32* fstr) {
+    Seg s;
+    s.str = fstr[f];
+    s.roS = fro[2 * f];
+    s.roE = fro[2 * f + 1];
+    return s;
+}
+
+// a warp per transcript p: cq null, ccount[p] = the q of its pairs that pass; else write them at coff[p]
+extern "C" __global__ void chim_mult_pairs(long long nf, const u64* tr_off, const u32* fread, const u64* fro,
+                                           const u32* fstr, const int* fsc, const u8* fok, const u32* rlen0,
+                                           const u32* rlen1, const int* mnc, u32* ccount, const u64* coff, u32* cq) {
+    long long p = ((long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    u32 lane = threadIdx.x % 32;
+    if (p >= nf) return;  // (the whole warp)
+    u32 found = 0;
+    if (fok[p]) {
+        u32 t = fread[p];
+        u64 readLength[2] = {rlen0[t], rlen1[t]};
+        int maxPossible = (int)(readLength[0] + readLength[1]);
+        int maxNonChim = mnc[t];
+        Seg s1 = seg_at(p, fro, fstr);
+        int m1 = fsc[p];
+        u64 end = tr_off[t + 1];
+        for (u64 c = p + 1; c < end; c += 32) {
+            u64 q = c + lane;
+            bool pass = false;
+            if (q < end && fok[q]) {
+                Seg s2 = seg_at(q, fro, fstr);
+                if (!(s1.str != 0 && s2.str != 0 && s2.str != s1.str)) {
+                    int chimScore = chimericAlignScore(m1, s1, fsc[q], s2, readLength);
+                    pass = chimScore > maxNonChim && chimScore >= maxPossible - (int)par.chimScoreDropMax &&
+                           chimScore >= (int)par.chimScoreMin;
+                }
+            }
+            unsigned b = __ballot_sync(0xffffffffu, pass);
+            if (cq && pass) cq[coff[p] + found + __popc(b & ((1u << lane) - 1))] = (u32)q;
+            found += __popc(b);
+        }
+    }
+    if (!cq && lane == 0) ccount[p] = found;
+}
+
+// The scan of chimericDetectionMult over the pairs that passed chim_mult_pairs, transcripts f0 .. f1 of the read.
+// pass 0: the final chimScoreBest; pass 1: chimN, the alignments within multimapScoreRange of `best`; pass 2: write
+// them to out
+__device__ u32 chim_mult_scan(int pass, int best, u64 f0, u64 f1, const u64* ftr, const u64* fro, const u32* fstr,
+                              const int* fsc, const u64* coff, const u32* cq, const u8* R0, const u8* R2, u64 Lread,
+                              const u64* readLength, int maxNonChim, int& chimScoreBest, ChimMRec* out) {
     int range = (int)par.chimMultimapScoreRange;
     chimScoreBest = 0;
     u32 count = 0;
-    // the windows with transcripts, as select_reads walks them: those before wEnd with a job and transcripts
-    u32 wEnd = nW;
-    {
-        u64 trNtotal = 0;
-        for (u32 iW = 0; iW < nW; iW++) {
-            int j = win_job[waoff[t] + iW];
-            if (j < 0 || wouts[j].nWinTr == 0) continue;
-            if (trNtotal + par.alignTranscriptsPerWindowNmax >= par.alignTranscriptsPerReadNmax) {
-                wEnd = iW;
-                break;
-            }
-            trNtotal += wouts[j].nWinTr;
-        }
-    }
     ChimMRec cur;
-    for (u32 iW1 = 0; iW1 < wEnd; iW1++) {
-        int jj1 = win_job[waoff[t] + iW1];
-        if (jj1 < 0 || wouts[jj1].nWinTr == 0) continue;
-        u32 j1 = (u32)jj1;
-        const Tr* sl1 = (const Tr*)slotptr[j1];
-        const u32* ix1 = (const u32*)idxptr[j1];
-        for (u32 iA1 = 0; iA1 < wouts[j1].nWinTr; iA1++) {
-            const Tr& t1 = sl1[ix1[iA1]];
-            if (!seg_check(t1)) continue;
-            Seg s1;
-            make_seg(t1, Lread, readLength, s1);
-            for (u32 iW2 = iW1; iW2 < wEnd; iW2++) {
-                int jj2 = win_job[waoff[t] + iW2];
-                if (jj2 < 0 || wouts[jj2].nWinTr == 0) continue;
-                u32 j2 = (u32)jj2;
-                const Tr* sl2 = (const Tr*)slotptr[j2];
-                const u32* ix2 = (const u32*)idxptr[j2];
-                for (u32 iA2 = (iW1 != iW2 ? 0 : iA1 + 1); iA2 < wouts[j2].nWinTr; iA2++) {
-                    const Tr& t2 = sl2[ix2[iA2]];
-                    if (!seg_check(t2)) continue;
-                    Seg s2;
-                    make_seg(t2, Lread, readLength, s2);
-                    if (s1.str != 0 && s2.str != 0 && s2.str != s1.str) continue;
-                    int chimScore = chimericAlignScore(t1, s1, t2, s2, readLength);
-                    if (chimScore > maxNonChim && chimScore >= maxPossible - (int)par.chimScoreDropMax &&
-                        chimScore >= (int)par.chimScoreMin && chimScore >= chimScoreBest - range) {
-                        if (!chim_align(t1, s1, t2, s2, chimScore, R0, R2, Lread, readLength, cur)) continue;
-                        if (cur.chimScore > maxNonChim) {
-                            if (cur.chimScore > chimScoreBest) chimScoreBest = cur.chimScore;
-                            if (pass >= 1 && cur.chimScore >= best - range) {
-                                if (pass == 2) out[count] = cur;
-                                count++;
-                            }
-                        }
+    for (u64 p = f0; p < f1; p++) {
+        if (coff[p] == coff[p + 1]) continue;
+        const Tr& t1 = *(const Tr*)ftr[p];
+        Seg s1 = seg_at(p, fro, fstr);
+        for (u64 c = coff[p]; c < coff[p + 1]; c++) {
+            u32 q = cq[c];
+            const Tr& t2 = *(const Tr*)ftr[q];
+            Seg s2 = seg_at(q, fro, fstr);
+            int chimScore = chimericAlignScore(fsc[p], s1, fsc[q], s2, readLength);
+            if (chimScore >= chimScoreBest - range) {
+                if (!chim_align(t1, s1, t2, s2, chimScore, R0, R2, Lread, readLength, cur)) continue;
+                if (cur.chimScore > maxNonChim) {
+                    if (cur.chimScore > chimScoreBest) chimScoreBest = cur.chimScore;
+                    if (pass >= 1 && cur.chimScore >= best - range) {
+                        if (pass == 2) out[count] = cur;
+                        count++;
                     }
                 }
             }
@@ -519,44 +603,39 @@ __device__ u32 chim_mult_scan(int pass, int best, const ReadRes& r, u32 t, u32 n
 
 // cand null: count[t] = the chimeric alignments of read t (0: not chimeric); else write the records of the reads
 // cand[0..n) at rec_off
-extern "C" __global__ void chim_mult(int n, const u32* cand, const ReadRes* res, const u32* nWin, const u64* waoff,
-                                     const int* win_job, const WinOut* wouts, const u64* slotptr, const u64* idxptr,
+extern "C" __global__ void chim_mult(int n, const u32* cand, const u64* tr_off, const u64* ftr, const u64* fro,
+                                     const u32* fstr, const int* fsc, const u64* coff, const u32* cq, const int* mnc,
                                      const u8* R0, const u8* R2, const u64* roff, const u32* Lreads,
-                                     const u32* rlen0, const u32* rlen1, const u8* skip, int merged,
-                                     u32* count, const u64* rec_off, ChimMRec* out) {
+                                     const u32* rlen0, const u32* rlen1, int merged, u32* count, const u64* rec_off,
+                                     ChimMRec* out) {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
     u32 t = cand ? cand[k] : (u32)k;
-    const ReadRes& r = res[t];
     u64 readLength[2] = {rlen0[t], rlen1[t]};
+    u64 f0 = tr_off[t], f1 = tr_off[t + 1];
     u32 c = 0;
-    // chimericDetection: trBest->maxScore <= readLength[0] + readLength[1] - chimNonchimScoreDropMin; the merged
-    // mates (chimericDetectionPEmerged) are gated on the pair's alignments, by the caller
-    if (r.nW > 0 && r.best.job != 0xFFFFFFFFu && !(skip && skip[t])) {
-        const Tr& trBest = ((const Tr*)slotptr[r.best.job])[r.best.slot];
-        int maxNonChim = trBest.maxScore;
-        if (merged || maxNonChim <= (int)(readLength[0] + readLength[1]) - (int)par.chimNonchimScoreDropMin) {
-            const u8* r0 = R0 + roff[t];
-            const u8* r2 = R2 + roff[t];
-            int best, b2;
-            chim_mult_scan(0, 0, r, t, nWin[t], waoff, win_job, wouts, slotptr, idxptr, r0, r2, Lreads[t],
-                           readLength, maxNonChim, best, 0);
-            if (best > 0) {
-                c = chim_mult_scan(1, best, r, t, nWin[t], waoff, win_job, wouts, slotptr, idxptr, r0, r2,
-                                   Lreads[t], readLength, maxNonChim, b2, 0);
-                if (c > par.chimMultimapNmax) c = 0;
-                if (c > 0 && cand) {
-                    ChimMRec* o = out + rec_off[k];
-                    chim_mult_scan(2, best, r, t, nWin[t], waoff, win_job, wouts, slotptr, idxptr, r0, r2,
-                                   Lreads[t], readLength, maxNonChim, b2, o);
-                    for (u32 i = 0; i < c; i++) {
-                        o[i].read = t;
-                        o[i].chimN = c;
-                        o[i].chimScoreBest = best;
-                        o[i].maxNonChim = maxNonChim;
-                        o[i].mergedL = merged ? (u32)Lreads[t] : 0;
-                        o[i].pad = 0;
-                    }
+    if (coff[f1] > coff[f0]) {  // (a read looked at with no pair through the gates: chimScoreBest 0)
+        int maxNonChim = mnc[t];
+        const u8* r0 = R0 + roff[t];
+        const u8* r2 = R2 + roff[t];
+        int best, b2;
+        chim_mult_scan(0, 0, f0, f1, ftr, fro, fstr, fsc, coff, cq, r0, r2, Lreads[t], readLength, maxNonChim, best,
+                       0);
+        if (best > 0) {
+            c = chim_mult_scan(1, best, f0, f1, ftr, fro, fstr, fsc, coff, cq, r0, r2, Lreads[t], readLength,
+                               maxNonChim, b2, 0);
+            if (c > par.chimMultimapNmax) c = 0;
+            if (c > 0 && cand) {
+                ChimMRec* o = out + rec_off[k];
+                chim_mult_scan(2, best, f0, f1, ftr, fro, fstr, fsc, coff, cq, r0, r2, Lreads[t], readLength,
+                               maxNonChim, b2, o);
+                for (u32 i = 0; i < c; i++) {
+                    o[i].read = t;
+                    o[i].chimN = c;
+                    o[i].chimScoreBest = best;
+                    o[i].maxNonChim = maxNonChim;
+                    o[i].mergedL = merged ? (u32)Lreads[t] : 0;
+                    o[i].pad = 0;
                 }
             }
         }

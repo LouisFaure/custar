@@ -5,12 +5,16 @@ at once. A host thread compresses them on a CUDA stream of its own while the
 GPU aligns the next group, and writes the blocks through a page-locked
 buffer. Deflate is the nvCOMP code of cubam; the CRC32 of each block is
 computed here with a warp per block (32 slices joined as ``crc32_combine``).
+When the GPU has no room for nvCOMP's buffers (the next group holds it), the
+piece is compressed on the host with zlib instead: the same records.
 """
 
 from __future__ import annotations
 
 import queue
+import struct
 import threading
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -119,6 +123,22 @@ def bgzf_blocks(data, level: int):
     return out
 
 
+def bgzf_blocks_host(data: np.ndarray, level: int) -> bytes:
+    """``data`` as BGZF blocks of ``BLOCK_DATA`` bytes, compressed by zlib on the host (without the EOF block)."""
+    from cubam.bgzf import BLOCK_DATA
+
+    out = []
+    for k in range(0, int(data.size), BLOCK_DATA):
+        raw = data[k : k + BLOCK_DATA].tobytes()
+        c = zlib.compressobj(min(max(level, 0), 9), zlib.DEFLATED, -15)
+        comp = c.compress(raw) + c.flush()
+        if len(comp) + 26 > 1 << 16:  # (as bgzf_frame: a stored block)
+            comp = b"\x01" + struct.pack("<HH", len(raw), len(raw) ^ 0xFFFF) + raw
+        head = b"\x1f\x8b\x08\x04\x00\x00\x00\x00\x00\xff\x06\x00BC\x02\x00"
+        out += [head, struct.pack("<H", len(comp) + 25), comp, struct.pack("<II", zlib.crc32(raw), len(raw))]
+    return b"".join(out)
+
+
 class BamWriter:
     """A BGZF file written from data on the GPU by a thread of its own.
 
@@ -170,11 +190,14 @@ class BamWriter:
                     try:
                         if item is None:
                             if self._pend is not None:
-                                self._out(bgzf_blocks(self._pend, self.level))
+                                self._out(self._blocks(self._pend))
                             break
                         self._stream.wait_event(item[1])
                         self._feed(item[0])
-                        item = ()  # the bytes can go now, not when the next ones come
+                        # the bytes can go now, not when the next ones come; once this stream is done with them
+                        # (the copy of a tail into _pend): freed, their memory is the caller's stream's again
+                        self._stream.synchronize()
+                        item = ()
                     finally:
                         self._q.task_done()
         except BaseException as e:  # noqa: BLE001 - raised in the caller
@@ -195,18 +218,33 @@ class BamWriter:
             if head.size < BLOCK_DATA:
                 self._pend = head
                 return
-            self._out(bgzf_blocks(head, self.level))
+            self._out(self._blocks(head))
         end = pos + (n - pos) // BLOCK_DATA * BLOCK_DATA
         step = PIECE_BYTES // BLOCK_DATA * BLOCK_DATA
         for k in range(pos, end, step):
-            self._out(bgzf_blocks(data[k : min(k + step, end)], self.level))
+            self._out(self._blocks(data[k : min(k + step, end)]))
         if end < n:
             self._pend = data[end:].copy()
 
-    def _out(self, blocks) -> None:
-        """Copy the blocks to the host through the page-locked buffer and write them."""
+    def _blocks(self, data):
+        """bgzf_blocks of data on the GPU, or on the host (bytes) when the GPU has no room for them."""
         import cupy as cp
 
+        try:
+            return bgzf_blocks(data, self.level)
+        except cp.cuda.memory.OutOfMemoryError:
+            host = np.empty(int(data.size), np.uint8)
+            data.get(stream=self._stream, out=host)
+            self._stream.synchronize()
+            return bgzf_blocks_host(host, self.level)
+
+    def _out(self, blocks) -> None:
+        """Copy the blocks to the host through the page-locked buffer and write them (bytes: as they are)."""
+        import cupy as cp
+
+        if isinstance(blocks, bytes):
+            self._fh.write(blocks)
+            return
         n = int(blocks.size)
         if self._host is None or self._host.size < n:
             mem = cp.cuda.alloc_pinned_memory(max(n, PIECE_BYTES))
