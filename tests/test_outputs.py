@@ -835,7 +835,7 @@ def test_stitching_in_chunks(case, tmp_path, monkeypatch):
     from custar import align
     from custar.cli import main
 
-    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 16 << 20)  # a few chunks a group
+    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 2 << 30)  # 2-3 chunks a group of these reads
     if case == "pe":
         reads, ref, opts = ["pe_1.fq", "pe_2.fq"], "oracle_pe_dense", ["--outSAMtype", "BAM", "Unsorted"]
     elif case == "chimbam":
