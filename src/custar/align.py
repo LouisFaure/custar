@@ -473,13 +473,25 @@ def _compact(nj: int, outs, slotptr, idxptr, tr_bytes: int) -> Slots:
     return Slots([buf], sp, ip, ntr.astype(cp.uint32))
 
 
-STITCH_CHUNK_BYTES = 2 << 30  # room for transcripts reserved at once in stitching (then packed)
+STITCH_CHUNK_BYTES = None  # room for transcripts reserved at once in stitching (then packed); None: from free memory
+STITCH_FREE_SHARE = 0.25  # of the GPU's free memory (with the pool's free blocks), when STITCH_CHUNK_BYTES is None
+
+
+def _stitch_budget() -> int:
+    import cupy as cp
+
+    if STITCH_CHUNK_BYTES is not None:
+        return STITCH_CHUNK_BYTES
+    pool = cp.get_default_memory_pool()
+    free = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes()
+    return max(int(free * STITCH_FREE_SHARE), 1 << 30)
 
 
 def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOptions):
-    """stitch() on chunks of reads (all the windows of a read in one) that each reserve at most STITCH_CHUNK_BYTES of
-    room for transcripts, their packed transcripts put together: the same result, the GPU memory of the room for
-    one chunk only."""
+    """stitch() on chunks of reads (all the windows of a read in one) that each reserve at most the stitching budget of
+    room for transcripts (a share of the free GPU memory), their packed transcripts put together: the same result,
+    the GPU memory of the room for one chunk only. Each chunk repeats stitching's rounds, so a group that fits is
+    one chunk."""
     import cupy as cp
 
     n = len(reads)
@@ -494,12 +506,13 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
     if nwin:
         cp.add.at(per_read, read_of_win.astype(cp.int64), room)
     cum = cp.cumsum(per_read).get() if n else np.zeros(0, np.int64)
-    if not n or cum[-1] <= STITCH_CHUNK_BYTES:
+    budget = _stitch_budget()
+    if not n or cum[-1] <= budget:
         return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt)
     edges = [0]
     while edges[-1] < n:
         a = edges[-1]
-        z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + STITCH_CHUNK_BYTES, side="right"))
+        z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
         edges.append(min(max(z, a + 1), n))
     jobs_l, outs_l, sp_l, ip_l, caps_l, bufs = [], [], [], [], [], []
     win_job = cp.full(max(nwin, 1), -1, dtype=cp.int32)
