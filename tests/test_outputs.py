@@ -789,3 +789,41 @@ def test_packed_genome(case, tmp_path):
     for f in ["SJ.out.tab", "Chimeric.out.junction", "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex"]:
         if (rd / f).exists():
             assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+
+
+def test_two_pass_from_stdin(tmp_path):
+    """--twopassMode Basic with the reads on the standard input (read twice: custar copies them once first)."""
+    import subprocess
+    import sys
+
+    gdir, ref = need("star_chr19_dense", "star_2pass_se")
+    with open(DATA / "reads_se.fq", "rb") as fh:
+        subprocess.run([sys.executable, "-c", "import sys; from custar.cli import main; main(sys.argv[1:])",
+                        "--genomeDir", str(gdir), "--readFilesIn", "-", "--outFileNamePrefix", f"{tmp_path}/",
+                        "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--twopassMode", "Basic",
+                        "--sjdbInsertSave", "All", "--groupBases", "3000000"], stdin=fh, check=True)
+    assert not (tmp_path / "_STARtmp").exists()
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["_STARpass1/SJ.out.tab", "SJ.out.tab", "_STARgenome/SA"]:
+        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+def test_groups_split_when_out_of_gpu_memory(tmp_path):
+    """A group that does not fit in GPU memory is aligned in pieces of its reads, with the same output (the CuPy pool
+    capped at 6 GiB in a process of its own: the 8 Mb group of pairs takes about 18 GiB)."""
+    import subprocess
+    import sys
+
+    gdir, ref = need("star_chr19_dense", "star_bysj_pe")
+    code = ("import sys, cupy as cp; cp.get_default_memory_pool().set_limit(size=6 * 2**30); "
+            "from custar.cli import main; main(sys.argv[1:])")
+    p = subprocess.run([sys.executable, "-c", code, "--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pe_1.fq"),
+                        str(DATA / "pe_2.fq"), "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM",
+                        "Unsorted", "SortedByCoordinate", "--outFilterType", "BySJout", "--quantMode", "GeneCounts",
+                        "--outSAMunmapped", "Within"], capture_output=True, text=True, check=True)
+    assert "did not fit in GPU memory" in p.stderr
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:
+        assert (tmp_path / f).read_text() == (ref / f).read_text(), f
