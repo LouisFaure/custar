@@ -1,0 +1,61 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = [ "hatch-vcs", "hatchling" ]
+
+[project]
+name = "custar"
+description = "Align RNA-seq reads on the GPU, with the same output as STAR"
+readme = "README.md"
+keywords = [ "STAR", "RNA-seq", "alignment", "FASTQ", "GPU", "RAPIDS" ]
+license = "MIT"
+authors = [ { name = "Louis Faure" } ]
+requires-python = ">=3.11"
+classifiers = [
+  "Environment :: GPU :: NVIDIA CUDA :: 12",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dynamic = [ "version" ]
+dependencies = [
+  "cubam",
+  "isal>=1.9.1",
+  "numpy>=2",
+]
+scripts.custar = "custar.cli:main"
+optional-dependencies.rapids-cu12 = [
+  "cupy-cuda12x[ctk]>=14",
+  "nvidia-libnvcomp-cu12>=5.1,<6",  # cubam loads libnvcomp.so.5
+]
+
+[dependency-groups]
+dev = [ "ruff>=0.17" ]
+bench = [
+  "nvidia-ml-py>=12",
+  "psutil>=6",
+]
+test = [
+  "pytest>=9",
+  "pytest-xdist>=3.8",
+]
+
+[tool.hatch]
+version.source = "vcs"
+version.fallback-version = "0.0.0"
+build.targets.wheel.packages = [ "src/custar" ]
+
+[tool.uv]
+default-groups = [ "dev", "test" ]
+# cubam writes the BGZF blocks of the BAM output (GPU Deflate through nvCOMP)
+sources.cubam = { path = "../cubam", editable = true }
+
+[tool.ruff]
+line-length = 120
+src = [ "src" ]
+lint.select = [ "B", "E", "F", "I", "UP", "W", "BLE", "SIM" ]
+
+[tool.pytest]
+testpaths = [ "tests" ]
+addopts = [ "--import-mode=importlib" ]
+pythonpath = [ "tests" ]

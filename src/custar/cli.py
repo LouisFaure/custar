@@ -1,0 +1,198 @@
+"""custar: STAR's command line (--runMode alignReads), for the options custar follows."""
+
+from __future__ import annotations
+
+import dataclasses
+import sys
+
+from .options import StarOptions
+
+USAGE = """custar --genomeDir DIR --readFilesIn R1.fq[.gz] [R2.fq[.gz]] [--outFileNamePrefix PREFIX] [STAR options]
+custar --runMode genomeGenerate --genomeDir DIR --genomeFastaFiles genome.fa [--sjdbGTFfile genes.gtf] [...]
+custar --runMode inputAlignmentsFromBAM --inputBAMfile sorted.bam --outWigType ... | --bamRemoveDuplicatesType ...
+custar --runMode liftOver --genomeChainFiles file.chain --sjdbGTFfile genes.gtf
+
+STAR 2.7.2a on the GPU, with the same output: the alignments (BAM or SAM), SJ.out.tab, Log.final.out, and the
+other outputs of STAR's options (quantification, STARsolo, chimeric alignments, signal, ...); the genome index
+(Genome, SA, SAindex) as STAR builds it.
+
+custar options:
+  --groupBases N        bases aligned at once on the GPU (default 50000000): smaller takes less GPU memory
+  --genomePacked        keep the genome as 2 bits per base on the GPU (4x less memory for it; the same results)
+  --verbose             print the time of each step
+
+STAR options taken as they are:
+  {star}
+
+STAR options ignored (CPU threads, temporary files, memory limits), or taken at their default only:
+  {ignored}
+"""
+
+# options of STAR that only tune the CPU run
+IGNORED = {"runThreadN": "*", "readFilesCommand": "*", "genomeLoad": "*", "outTmpDir": "*", "limitBAMsortRAM": "*",
+           "outBAMsortingThreadN": "*", "outBAMsortingBinsN": "*",
+           "outSAMorder": "*",
+           # buffers, limits and run settings with no effect on the output
+           "limitGenomeGenerateRAM": "*", "genomeFileSizes": "*", "limitIObufferSize": "*",
+           "limitOutSAMoneReadBytes": "*",
+           "quantTranscriptomeBAMcompression": "*", "outTmpKeep": "*", "runDirPerm": "*", "sysShell": "*",
+           "readMatesLengthsIn": "*", "limitNreadsSoft": "*",
+           # used only by STAR's long-read build
+           "winReadCoverageRelativeMin": "*", "winReadCoverageBasesMin": "*",
+           # supported at STAR's defaults only
+           "outBAMcompression": "*", "limitOutSJcollapsed": "*", "limitOutSJoneRead": "*",
+           "outSJtype": ["Standard"], "parametersFiles": ["-"]}
+
+
+def _fields() -> dict:
+    return {f.name: f for f in dataclasses.fields(StarOptions)}
+
+
+def _convert(name: str, values: list[str], default):
+    if isinstance(default, tuple):
+        if default and isinstance(default[0], int):
+            return tuple(int(v) for v in values)
+        if default and isinstance(default[0], float):
+            return tuple(float(v) for v in values)
+        return tuple(values)
+    if len(values) != 1:
+        raise ValueError(f"--{name} takes one value")
+    if isinstance(default, bool):
+        return values[0].lower() in ("1", "true", "yes")
+    if isinstance(default, int):
+        return int(values[0])
+    if isinstance(default, float):
+        return float(values[0])
+    return values[0]
+
+
+def parse(argv: list[str]) -> tuple[dict, StarOptions]:
+    """The run arguments (genomeDir, readFilesIn, ...) and the StarOptions of a STAR-like command line."""
+    groups: list[tuple[str, list[str]]] = []
+    for a in argv:
+        if a.startswith("--") and len(a) > 2 and not a[2].isdigit():
+            groups.append((a[2:], []))
+        elif groups:
+            groups[-1][1].append(a)
+        else:
+            raise ValueError(f"unexpected argument {a!r}")
+    run = {"genomeDir": None, "readFilesIn": None, "readFilesPrefix": "-", "runMode": "alignReads", "inputBAMfile": "-",
+           "outFileNamePrefix": "./", "outSAMtype": ["BAM", "Unsorted"], "genomeFastaFiles": [],
+           "genomeSAindexNbases": 14, "genomeChrBinNbits": 18, "genomeSAsparseD": 1, "genomeSuffixLengthMax": -1,
+           "limitSjdbInsertNsj": 1000000, "genomeConsensusFile": "-", "genomeChainFiles": [],
+           "groupBases": 50_000_000, "verbose": False, "outBAMcompression": 1,
+           "genomePacked": False}
+    fields = _fields()
+    kw = {}
+    for name, vals in groups:
+        if name in ("genomeDir", "outFileNamePrefix", "readFilesPrefix", "runMode", "inputBAMfile",
+                    "genomeConsensusFile"):
+            run[name] = vals[0]
+        elif name in ("readFilesIn", "outSAMtype", "genomeFastaFiles", "genomeChainFiles"):
+            run[name] = vals
+        elif name in ("genomeSAindexNbases", "genomeChrBinNbits", "genomeSAsparseD", "genomeSuffixLengthMax",
+                      "limitSjdbInsertNsj", "groupBases"):
+            run[name] = int(vals[0])
+        elif name in ("verbose", "genomePacked"):
+            run[name] = True
+        elif name in fields:
+            kw[name] = _convert(name, vals, fields[name].default)
+        elif name in IGNORED:
+            if name == "outBAMcompression":
+                run[name] = max(1, min(9, int(vals[0]))) if vals and int(vals[0]) > 0 else 1
+            allowed = IGNORED[name]
+            if allowed != "*" and vals != allowed:
+                raise ValueError(f"--{name} {' '.join(vals)}: not supported yet (only {' '.join(allowed)})")
+        else:
+            raise ValueError(f"--{name}: not supported yet")
+    if run["runMode"] not in ("alignReads", "inputAlignmentsFromBAM", "genomeGenerate", "liftOver"):
+        raise ValueError("--runMode: alignReads, genomeGenerate, inputAlignmentsFromBAM or liftOver")
+    if run["runMode"] in ("inputAlignmentsFromBAM", "liftOver"):
+        return run, StarOptions(**kw)
+    if run["runMode"] == "genomeGenerate":
+        if not run["genomeDir"] or not run["genomeFastaFiles"]:
+            raise ValueError("--runMode genomeGenerate needs --genomeDir and --genomeFastaFiles")
+        run["sjdbOverhangSet"] = "sjdbOverhang" in kw
+        return run, StarOptions(**kw)
+    if not run["genomeDir"] or not run["readFilesIn"]:
+        raise ValueError("--genomeDir and --readFilesIn are required")
+    if kw.get("readFilesType", ("Fastx",))[0] == "SAM" and len(run["readFilesIn"]) != 1:
+        raise ValueError("--readFilesType SAM: one --readFilesIn (comma-separated SAM files)")
+    if len(run["readFilesIn"]) > 2:
+        raise ValueError("--readFilesIn: read 1 [read 2], each a file or comma-separated files")
+    return run, StarOptions(**kw)
+
+
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] in ("-h", "--help"):
+        star = ", ".join(f"--{f}" for f in _fields())
+        print(USAGE.format(star=star, ignored=", ".join(f"--{k}" for k in IGNORED)))
+        return
+    try:
+        run, opt = parse(argv)
+    except ValueError as e:
+        sys.exit(f"custar: {e}")
+    if run["runMode"] == "liftOver":
+        from pathlib import Path
+
+        from .liftover import lift_gtf
+
+        if not run["genomeChainFiles"] or opt.sjdbGTFfile == "-":
+            sys.exit("custar: --runMode liftOver needs --genomeChainFiles and --sjdbGTFfile")
+        Path(f"{run['outFileNamePrefix']}x").parent.mkdir(parents=True, exist_ok=True)
+        lift_gtf(opt.sjdbGTFfile, run["genomeChainFiles"][0], run["outFileNamePrefix"])  # (STAR: the first file)
+        return
+    if run["runMode"] == "genomeGenerate":
+        from .genomegen import genome_generate
+
+        annot = opt.sjdbGTFfile != "-" or opt.sjdbFileChrStartEnd[0] != "-"
+        if not annot and run["sjdbOverhangSet"] and opt.sjdbOverhang > 0:
+            sys.exit("custar: do not give --sjdbOverhang > 0 for a genome without annotations")
+        genome_generate(run["genomeDir"], run["genomeFastaFiles"], opt, command_line="custar " + " ".join(argv),
+                        sa_index_nbases=run["genomeSAindexNbases"], chr_bin_bits=run["genomeChrBinNbits"],
+                        sparse_d=run["genomeSAsparseD"], suffix_max=run["genomeSuffixLengthMax"],
+                        sjdb_overhang=opt.sjdbOverhang, limit_sjdb_insert=run["limitSjdbInsertNsj"],
+                        consensus=run["genomeConsensusFile"])
+        return
+    if run["runMode"] == "inputAlignmentsFromBAM":  # the signal of a sorted BAM file
+        from pathlib import Path
+
+        from .signal import signal_from_bam
+
+        if run["inputBAMfile"] == "-":
+            sys.exit("custar: --runMode inputAlignmentsFromBAM needs --inputBAMfile")
+        Path(f"{run['outFileNamePrefix']}x").parent.mkdir(parents=True, exist_ok=True)
+        if opt.outWigType[0] != "None":  # (Parameters: the signal, else the duplicates)
+            signal_from_bam(run["inputBAMfile"], run["outFileNamePrefix"], opt)
+        elif opt.bamRemoveDuplicatesType != "-":
+            from .dedup import remove_duplicates
+
+            remove_duplicates(run["inputBAMfile"], f"{run['outFileNamePrefix']}Processed.out.bam", opt,
+                              level=run["outBAMcompression"])
+        else:
+            sys.exit("custar: --runMode inputAlignmentsFromBAM needs --outWigType or --bamRemoveDuplicatesType")
+        return
+    kinds = [x.lower() for x in run["outSAMtype"]]
+    if kinds == ["none"]:
+        kinds = ["bam"]
+    elif kinds == ["sam"]:
+        pass
+    elif len(kinds) < 2 or kinds[0] != "bam" or not set(kinds[1:]) <= {"unsorted", "sortedbycoordinate"}:
+        sys.exit("custar: --outSAMtype BAM Unsorted, BAM SortedByCoordinate, BAM Unsorted SortedByCoordinate, SAM or "
+                 "None")
+    from .run import align_reads
+
+    r = run["readFilesIn"]
+    if run["readFilesPrefix"] != "-":  # prepended to each read file
+        r = [",".join(run["readFilesPrefix"] + x for x in f.split(",")) for f in r]
+    align_reads(run["genomeDir"], r[0], run["outFileNamePrefix"], r2=r[1] if len(r) > 1 else None, opt=opt,
+                group_bases=run["groupBases"], level=run["outBAMcompression"],
+                command_line="custar " + " ".join(argv), verbose=run["verbose"],
+                unsorted="unsorted" in kinds, sorted_coord="sortedbycoordinate" in kinds, sam=kinds == ["sam"],
+                genome_fasta=[x for x in run["genomeFastaFiles"] if x != "-"], suffix_max=run["genomeSuffixLengthMax"],
+                genome_packed=run["genomePacked"])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,791 @@
+"""Whole runs against STAR 2.7.2a on one thread: the BAM records, SJ.out.tab and Log.final.out."""
+
+from __future__ import annotations
+
+import pytest
+from bamrecords import records
+from conftest import DATA, need
+
+CASES = {
+    "se_dense": ("star_chr19_dense", ["reads_se.fq"], "oracle_se_dense"),
+    "pe_dense": ("star_chr19_dense", ["pe_1.fq", "pe_2.fq"], "oracle_pe_dense"),
+    "se_sparse": ("star_chr19_sparse2", ["reads_se.fq"], "star_sparse_se"),
+    "pe_sparse": ("star_chr19_sparse2", ["pe_1.fq", "pe_2.fq"], "star_sparse_pe"),
+}
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_same_as_star(case, tmp_path, request):
+    from custar.run import align_reads
+
+    gdir, reads, ref = CASES[case]
+    need(gdir, *reads, f"{ref}/Aligned.out.bam")
+    g = request.getfixturevalue("chr19_sparse" if "sparse" in gdir else "chr19_dense")
+    r2 = DATA / reads[1] if len(reads) > 1 else None
+    align_reads(g, DATA / reads[0], f"{tmp_path}/", r2=r2, group_bases=3_000_000)  # several groups
+    mine = records(tmp_path / "Aligned.out.bam")
+    theirs = records(DATA / ref / "Aligned.out.bam")
+    assert len(mine) == len(theirs)
+    assert mine == theirs
+    assert (tmp_path / "SJ.out.tab").read_text() == (DATA / ref / "SJ.out.tab").read_text()
+    a = (tmp_path / "Log.final.out").read_text().splitlines()[5:]
+    b = (DATA / ref / "Log.final.out").read_text().splitlines()[5:]
+    assert a == b
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_sorted_by_coordinate(case, tmp_path, chr19_dense):
+    from custar.run import align_reads
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    (ref,) = need(f"star_sorted_{case}/Aligned.sortedByCoord.out.bam")
+    r2 = DATA / reads[1] if len(reads) > 1 else None
+    align_reads(chr19_dense, DATA / reads[0], f"{tmp_path}/", r2=r2, group_bases=3_000_000, sorted_coord=True,
+                unsorted=False)
+    assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_encode_options(case, tmp_path):
+    """ENCODE-like options: EndToEnd, all attributes, XS, a read group, more loci, longer introns."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_encode_{case}/Aligned.out.bam")
+    opts = (DATA / "encode_opts.txt").read_text().split()
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", *opts])
+    assert records(tmp_path / "Aligned.out.bam") == records(ref)
+    assert (tmp_path / "SJ.out.tab").read_text() == (DATA / f"star_encode_{case}" / "SJ.out.tab").read_text()
+    a = (tmp_path / "Log.final.out").read_text().splitlines()[5:]
+    b = (DATA / f"star_encode_{case}" / "Log.final.out").read_text().splitlines()[5:]
+    assert a == b
+
+
+@pytest.mark.parametrize("case", ["Within_se", "Within_pe", "WithinKeepPairs_pe"])
+def test_unmapped_within(case, tmp_path):
+    """--outSAMunmapped Within [KeepPairs], both BAM files at once (STAR's KeepPairs quirk in the sorted one)."""
+    from custar.cli import main
+
+    mode, kind = case.split("_")
+    reads = ["reads_se.fq"] if kind == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_unm_{case}")
+    um = ["Within", "KeepPairs"] if mode == "WithinKeepPairs" else ["Within"]
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate",
+          "--outSAMunmapped", *um])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_gene_counts(case, tmp_path):
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_gc_{case}/ReadsPerGene.out.tab")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "None", "--quantMode", "GeneCounts", "--groupBases", "3000000"])
+    assert not (tmp_path / "Aligned.out.bam").exists()
+    assert (tmp_path / "ReadsPerGene.out.tab").read_text() == ref.read_text()
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_by_sj_out(case, tmp_path):
+    """--outFilterType BySJout, with unmapped reads, GeneCounts and both BAM files."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_bysj_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outFilterType", "BySJout",
+          "--quantMode", "GeneCounts", "--outSAMunmapped", "Within", "--groupBases", "3000000"])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:
+        assert (tmp_path / f).read_text() == (ref / f).read_text(), f
+    assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == (ref / "Log.final.out").read_text().splitlines()[5:]
+
+
+@pytest.mark.parametrize("case", ["nogtf_se", "gtf_se", "nogtf_pe", "gtf_pe"])
+def test_two_pass(case, tmp_path):
+    """--twopassMode Basic: the 1st pass junctions, the genome with them inserted (Genome, SA, SAindex byte for
+    byte), and the outputs of the 2nd pass."""
+    from custar.cli import main
+
+    gtf, kind = case.split("_")
+    gdir = "star_chr19_dense" if gtf == "gtf" else "star_chr19_nogtf"
+    ref = f"star_2pass_{kind}" if gtf == "gtf" else f"star_2pass_nogtf_{kind}"
+    reads = ["reads_se.fq"] if kind == "se" else ["pe_1.fq", "pe_2.fq"]
+    gd, rd = need(gdir, ref)
+    main(["--genomeDir", str(gd), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--twopassMode", "Basic",
+          "--sjdbInsertSave", "All", "--groupBases", "3000000"])
+    for f in ["_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab", "_STARgenome/sjdbInfo.txt",
+              "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex", "SJ.out.tab"]:
+        assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(rd / f), f
+    assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == (rd / "Log.final.out").read_text().splitlines()[5:]
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_transcriptome_sam(case, tmp_path):
+    """--quantMode TranscriptomeSAM GeneCounts, with the primary alignments drawn as STAR on one thread."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_trsam_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "None", "--quantMode", "TranscriptomeSAM", "GeneCounts",
+          "--groupBases", "3000000"])
+    assert records(tmp_path / "Aligned.toTranscriptome.out.bam") == records(ref / "Aligned.toTranscriptome.out.bam")
+    assert (tmp_path / "ReadsPerGene.out.tab").read_text() == (ref / "ReadsPerGene.out.tab").read_text()
+
+
+def test_solo_gene(tmp_path):
+    """STARsolo: --soloType Droplet --soloFeatures Gene, 10x v3 barcodes (16 + 12)."""
+    from custar.cli import main
+
+    gdir, ref, wl = need("star_chr19_dense", "star_solo_Gene/Solo.out/matrix.mtx", "wl_3M.txt")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), str(DATA / "reads_bc.fq"),
+          "--outFileNamePrefix", f"{tmp_path}/", "--soloType", "Droplet", "--soloCBwhitelist", str(wl),
+          "--soloUMIlen", "12", "--soloFeatures", "Gene", "--groupBases", "3000000"])
+    r = DATA / "star_solo_Gene"
+    for f in ["Solo.out/Gene.stats", "Solo.out/genes.tsv", "Solo.out/barcodes.tsv", "Solo.out/matrix.mtx",
+              "SJ.out.tab"]:
+        assert (tmp_path / f).read_bytes() == (r / f).read_bytes(), f
+    assert records(tmp_path / "Aligned.out.bam") == records(r / "Aligned.out.bam")
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_output_options(case, tmp_path):
+    """--outSAMflagOR/AND, --outSAMtlen 2, --outSAMmode NoQS, --outSAMmultNmax, --outSAMprimaryFlag AllBestScore,
+    --readMapNumber, with both quantModes."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_misc_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--groupBases", "3000000",
+          *(DATA / "misc_opts.txt").read_text().split()])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:
+        assert (tmp_path / f).read_text() == (ref / f).read_text(), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_several_files(case, tmp_path):
+    """Comma-separated read files, a read group each, with BySJout (held reads from both files), TranscriptomeSAM and
+    the unmapped reads (they go into the transcriptome BAM too)."""
+    from custar.cli import main
+
+    if case == "se":
+        reads = [f"{DATA / 'se_a.fq'},{DATA / 'se_b.fq'}"]
+    else:
+        reads = [f"{DATA / 'pe_a_1.fq'},{DATA / 'pe_b_1.fq'}", f"{DATA / 'pe_a_2.fq'},{DATA / 'pe_b_2.fq'}"]
+    gdir, ref = need("star_chr19_dense", f"star_multi_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *reads, "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype",
+          "BAM", "Unsorted", "SortedByCoordinate", "--outSAMattrRGline", "ID:lane1", "SM:s", ",", "ID:lane2", "SM:s",
+          "--outFilterType", "BySJout", "--quantMode", "TranscriptomeSAM", "--outSAMunmapped", "Within",
+          "--groupBases", "3000000"])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe", "solo"])
+def test_unmapped_fastx(case, tmp_path):
+    """--outReadsUnmapped Fastx: Unmapped.out.mate1/2, with the held reads of BySJout (pairs) and the barcode reads of
+    STARsolo."""
+    from custar.cli import main
+
+    reads = {"se": ["reads_se.fq"], "pe": ["pe_1.fq", "pe_2.fq"], "solo": ["reads_se.fq", "reads_bc.fq"]}[case]
+    extra = {"se": [], "pe": ["--outFilterType", "BySJout"],
+             "solo": ["--soloType", "Droplet", "--soloCBwhitelist", str(DATA / "wl_3M.txt"), "--soloUMIlen", "12"]}[case]
+    gdir, ref = need("star_chr19_dense", f"star_fastx_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "None", "--outReadsUnmapped", "Fastx", "--groupBases", "3000000", *extra])
+    for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
+        assert (tmp_path / f).exists() == (ref / f).exists(), f
+        if (ref / f).exists():
+            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe", "encode_pe", "misc_pe", "misc_se"])
+def test_sam(case, tmp_path):
+    """--outSAMtype SAM: STAR's SAM writer (outputTranscriptSAM), with the unmapped reads, BySJout, the ENCODE
+    attributes, and the flag/tlen/NoQS/KeepPairs options it treats unlike the BAM writer."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case.endswith("se") else ["pe_1.fq", "pe_2.fq"]
+    extra = {"se": ["--outSAMunmapped", "Within", "--outFilterType", "BySJout"],
+             "pe": ["--outSAMunmapped", "Within", "--outFilterType", "BySJout"],
+             "encode_pe": (DATA / "encode_opts.txt").read_text().split(),
+             "misc_pe": (DATA / "misc_opts.txt").read_text().replace("TranscriptomeSAM", "").split()
+             + ["--outSAMunmapped", "Within", "KeepPairs"],
+             "misc_se": (DATA / "misc_opts.txt").read_text().replace("TranscriptomeSAM", "").split()
+             + ["--outSAMunmapped", "Within"]}[case]
+    gdir, ref = need("star_chr19_dense", f"star_sam_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "SAM", "--groupBases", "3000000", *extra])
+
+    def body(p):
+        return [x for x in p.read_bytes().split(b"\n") if not x.startswith(b"@")]
+
+    assert body(tmp_path / "Aligned.out.sam") == body(ref / "Aligned.out.sam")
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_read_id_number(case, tmp_path):
+    """--outSAMreadID Number in every output that names the reads (BySJout: the held reads keep their number)."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_readid_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--outSAMreadID", "Number", "--outSAMunmapped", "Within",
+          "--outFilterType", "BySJout", "--outReadsUnmapped", "Fastx", "--quantMode", "TranscriptomeSAM",
+          "--groupBases", "3000000"])
+    for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
+        if (ref / f).exists():
+            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+CLIP = {"se": "--clip5pNbases 3 --clip3pNbases 5 --clip3pAdapterSeq AAAAAAAAAAAA --clip3pAdapterMMp 0.1 "
+              "--clip3pAfterAdapterNbases 2",
+        "pe": "--clip5pNbases 2 4 --clip3pNbases 0 3 --clip3pAdapterSeq AGATCGGAAGAGC CTGTCTCTTATACAC "
+              "--clip3pAdapterMMp 0.1 0.2 --clip3pAfterAdapterNbases 1"}
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_clipping(case, tmp_path):
+    """--clip5pNbases, --clip3pNbases, --clip3pAdapterSeq/MMp, --clip3pAfterAdapterNbases (per mate): the clipped
+    bases are soft-clipped in the genome and transcriptome BAMs."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
+    gdir, ref = need("star_chr19_dense", f"star_clip_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--outSAMunmapped", "Within", "--outSAMattributes", "All",
+          "--quantMode", "TranscriptomeSAM", "GeneCounts", "--groupBases", "3000000", *CLIP[case].split()])
+    for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:
+        assert (tmp_path / f).read_text() == (ref / f).read_text(), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe", "nmax_se"])
+def test_random_order(case, tmp_path):
+    """--outMultimapperOrder Random: STAR's shuffles of the multimappers and the transcriptome primaries draw from
+    one generator, in read order (BySJout: the held reads draw again in the second stage)."""
+    from custar.cli import main
+
+    reads = ["pe_1.fq", "pe_2.fq"] if case == "pe" else ["reads_se.fq"]
+    if case == "nmax_se":
+        extra = ["--outSAMmultNmax", "2", "--outSAMprimaryFlag", "AllBestScore"]
+    else:
+        extra = ["--runRNGseed", "777", "--quantMode", "TranscriptomeSAM", "--outSAMunmapped", "Within",
+                 "--outFilterType", "BySJout"]
+    gdir, ref = need("star_chr19_dense", f"star_random_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--outMultimapperOrder", "Random", "--groupBases",
+          "3000000", *extra])
+    for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        if (ref / f).exists():
+            assert records(tmp_path / f) == records(ref / f), f
+
+
+CHIM = ("--chimSegmentMin 12 --chimJunctionOverhangMin 12 --chimScoreJunctionNonGTAG -4 --alignSJstitchMismatchNmax "
+        "5 -1 5 5 --chimSegmentReadGapMax 3")
+
+
+@pytest.mark.parametrize("case", ["se", "pe", "pechim", "fmt1"])
+def test_chimeric(case, tmp_path):
+    """Chimeric detection (chimericDetectionOld): Chimeric.out.junction, and the main outputs, which change too (STAR
+    keeps every transcript of a window when it looks for chimeras)."""
+    from custar.cli import main
+
+    reads = {"se": ["reads_se.fq"], "pe": ["pe_1.fq", "pe_2.fq"], "pechim": ["pechim_1.fq", "pechim_2.fq"],
+             "fmt1": ["reads_se.fq"]}[case]
+    if case == "fmt1":
+        extra = ["--outSAMtype", "None", "--chimSegmentMin", "15", "--chimOutJunctionFormat", "1", "--outFilterType",
+                 "BySJout"]
+    else:
+        extra = ["--outSAMtype", "BAM", "Unsorted", *CHIM.split()]
+        if case != "se":
+            extra += ["--outSAMattrRGline", "ID:grp1", "SM:s"]
+    gdir, ref = need("star_chr19_dense", f"star_chim_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", *extra])
+
+    def body(p):  # the first comment line holds the command line
+        return [x for x in p.read_text().splitlines() if not x.startswith("# 2.7.2a")]
+
+    assert body(tmp_path / "Chimeric.out.junction") == body(ref / "Chimeric.out.junction")
+    if case != "fmt1":
+        assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+    assert (tmp_path / "SJ.out.tab").read_text() == (ref / "SJ.out.tab").read_text()
+
+
+ARRIBA = ("--chimSegmentMin 10 --chimJunctionOverhangMin 10 --chimScoreMin 1 --chimScoreDropMax 30 "
+          "--chimScoreJunctionNonGTAG 0 --chimScoreSeparation 1 --alignSJstitchMismatchNmax 5 -1 5 5 "
+          "--chimSegmentReadGapMax 3")
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_chimeric_within_bam(case, tmp_path):
+    """--chimOutType WithinBAM (SoftClip for single reads, HardClip and Junctions for pairs): the chimeric records
+    (0x800, SA tags) replace the read's other outputs, in both BAM files."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pechim_1.fq", "pechim_2.fq"]
+    if case == "se":
+        extra = ["--chimOutType", "WithinBAM", "SoftClip"]
+    else:
+        extra = ["--chimOutType", "WithinBAM", "HardClip", "Junctions", "--outSAMattributes", "NH", "HI", "AS", "nM",
+                 "ch"]
+    gdir, ref = need("star_chr19_dense", f"star_chimbam_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within",
+          "--quantMode", "GeneCounts", "--groupBases", "3000000", *extra, *ARRIBA.split()])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab", "Chimeric.out.junction"]:
+        if (ref / f).exists():
+            assert (tmp_path / f).read_text() == (ref / f).read_text(), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_chimeric_sam(case, tmp_path):
+    """--chimOutType SeparateSAMold: Chimeric.out.sam (STAR's SAM writer on the two chimeric parts)."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pechim_1.fq", "pechim_2.fq"]
+    extra = (["--chimOutType", "SeparateSAMold", "Junctions"] if case == "se" else
+             ["--chimOutType", "SeparateSAMold", "--outSAMattrRGline", "ID:g", "SM:s"])
+    gdir, ref = need("star_chr19_dense", f"star_chimsam_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "None", "--outSAMattributes", "All", "--groupBases", "3000000", *extra,
+          *CHIM.split()])
+
+    def body(p):
+        return [x for x in p.read_text().splitlines() if not x.startswith("@")]
+
+    assert body(tmp_path / "Chimeric.out.sam") == body(ref / "Chimeric.out.sam")
+
+
+FUSION = ("--chimSegmentMin 12 --chimJunctionOverhangMin 8 --chimOutJunctionFormat 1 --alignSJDBoverhangMin 10 "
+          "--alignMatesGapMax 100000 --alignIntronMax 100000 --alignSJstitchMismatchNmax 5 -1 5 5 "
+          "--chimMultimapScoreRange 3 --chimScoreJunctionNonGTAG -4 --chimMultimapNmax 20 --chimNonchimScoreDropMin 10 "
+          "--alignInsertionFlush Right --alignSplicedMateMapLminOverLmate 0 --alignSplicedMateMapLmin 30")
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_chimeric_mult(case, tmp_path):
+    """--chimMultimapNmax > 0 (chimericDetectionMult, STAR-Fusion's options): the 20 columns of
+    Chimeric.out.junction."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "se" else ["pechim_1.fq", "pechim_2.fq"]
+    extra = [] if case == "se" else ["--outSAMattrRGline", "ID:GRPundef"]
+    gdir, ref = need("star_chr19_dense", f"star_chimmult_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--groupBases", "3000000", *FUSION.split(), *extra])
+
+    def body(p):
+        return [x for x in p.read_text().splitlines() if not x.startswith("# 2.7.2a")]
+
+    assert body(tmp_path / "Chimeric.out.junction") == body(ref / "Chimeric.out.junction")
+    assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+
+
+@pytest.mark.parametrize("case", ["pe", "pechim"])
+def test_pe_overlap(case, tmp_path):
+    """--peOverlapNbasesMin: overlapping mates merged and mapped as one read, whose alignments replace the pair's."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", f"star_peov_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / f"{case}_1.fq"), str(DATA / f"{case}_2.fq"),
+          "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--peOverlapNbasesMin", "12",
+          "--peOverlapMMp", "0.1", "--outSAMunmapped", "Within", "--outSAMattributes", "All", "--groupBases", "3000000"])
+    assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+    assert (tmp_path / "SJ.out.tab").read_text() == (ref / "SJ.out.tab").read_text()
+
+
+def test_star_fusion_options(tmp_path):
+    """STAR-Fusion's options: chimericDetectionMult with merged mates (PEmerged)."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", "star_fusion_pechim")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pechim_1.fq"), str(DATA / "pechim_2.fq"),
+          "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--groupBases", "3000000",
+          *FUSION.split(), "--peOverlapNbasesMin", "12", "--peOverlapMMp", "0.1", "--outSAMattrRGline", "ID:GRPundef"])
+
+    def body(p):
+        return [x for x in p.read_text().splitlines() if not x.startswith("# 2.7.2a")]
+
+    assert body(tmp_path / "Chimeric.out.junction") == body(ref / "Chimeric.out.junction")
+    assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+
+
+def test_pe_overlap_within_bam(tmp_path):
+    """chimericDetectionOld on merged mates (WithinBAM): the chimeric parts converted back to the pair."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", "star_peovbam_pechim")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pechim_1.fq"), str(DATA / "pechim_2.fq"),
+          "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate",
+          "--chimOutType", "WithinBAM", "SoftClip", *ARRIBA.split(), "--peOverlapNbasesMin", "10",
+          "--groupBases", "3000000"])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+
+
+@pytest.mark.parametrize("case", ["all", "gf", "sj", "Gene_SJ", "nowl", "nowl2"])
+def test_solo_features(case, tmp_path):
+    """STARsolo's SJ and GeneFull features (matrixSJ.mtx, matrixGeneFull.mtx, their stats), alone or together."""
+    from custar.cli import main
+
+    extra = {"all": ["--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull", "--soloUMIdedup", "1MM_All",
+                     "1MM_Directional"],
+             "gf": ["--outSAMtype", "None", "--soloFeatures", "GeneFull", "--soloStrand", "Unstranded"],
+             "sj": ["--outSAMtype", "None", "--soloFeatures", "SJ", "--outFilterType", "BySJout"],
+             "Gene_SJ": ["--outSAMtype", "BAM", "Unsorted", "--soloFeatures", "Gene", "SJ"],
+             "nowl": ["--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull"],
+             "nowl2": ["--outSAMtype", "None", "--soloFeatures", "GeneFull", "SJ"]}[case]
+    wl = "None" if case.startswith("nowl") else str(DATA / "wl_3M.txt")
+    gdir, ref = need("star_chr19_dense", f"star_solo_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), str(DATA / "reads_bc.fq"),
+          "--outFileNamePrefix", f"{tmp_path}/", "--soloType", "Droplet", "--soloCBwhitelist", wl,
+          "--soloUMIlen", "12", "--groupBases", "3000000", *extra])
+    names = sorted(p.name for p in (ref / "Solo.out").iterdir())
+    assert sorted(p.name for p in (tmp_path / "Solo.out").iterdir()) == names
+    for f in names:
+        assert (tmp_path / "Solo.out" / f).read_bytes() == (ref / "Solo.out" / f).read_bytes(), f
+
+
+def test_quality_conversion(tmp_path):
+    """--outQSconversionAdd (qualities shifted within 33..126 in every output) and --readFilesPrefix."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", "star_qs_pe")
+    main(["--genomeDir", str(gdir), "--readFilesPrefix", f"{DATA}/", "--readFilesIn", "pe_1.fq", "pe_2.fq",
+          "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--outQSconversionAdd", "-10",
+          "--outSAMunmapped", "Within", "--outReadsUnmapped", "Fastx", "--quantMode", "TranscriptomeSAM",
+          "--groupBases", "3000000"])
+    for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        assert records(tmp_path / f) == records(ref / f), f
+    for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
+        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+@pytest.mark.parametrize("case", ["gtfmap_se", "gtfmap_pe", "sjfile_se", "gtf2pass_pe"])
+def test_annotations_at_mapping(case, tmp_path):
+    """--sjdbGTFfile and --sjdbFileChrStartEnd at the mapping step: the transcript tables of <prefix>_STARgenome, the
+    junctions inserted into the genome, and the outputs (with two passes too)."""
+    from custar.cli import main
+
+    nogtf = case != "sjfile_se"
+    reads = ["reads_se.fq"] if case.endswith("se") else ["pe_1.fq", "pe_2.fq"]
+    extra = {"gtfmap_se": ["--sjdbGTFfile", str(DATA / "chr19.gtf"), "--quantMode", "GeneCounts", "TranscriptomeSAM"],
+             "gtfmap_pe": ["--sjdbGTFfile", str(DATA / "chr19.gtf"), "--sjdbOverhang", "99", "--quantMode", "GeneCounts",
+                           "TranscriptomeSAM"],
+             "sjfile_se": ["--sjdbFileChrStartEnd", str(DATA / "sj_extra.tab")],
+             "gtf2pass_pe": ["--sjdbGTFfile", str(DATA / "chr19.gtf"), "--twopassMode", "Basic", "--quantMode",
+                             "GeneCounts"]}[case]
+    gdir, ref = need("star_chr19_nogtf" if nogtf else "star_chr19_dense", f"star_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--groupBases", "3000000", *extra])
+    for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        if (ref / f).exists():
+            assert records(tmp_path / f) == records(ref / f), f
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab"] + [f"_STARgenome/{x}" for x in
+              ["exonGeTrInfo.tab", "exonInfo.tab", "geneInfo.tab", "transcriptInfo.tab", "sjdbList.fromGTF.out.tab",
+               "sjdbList.out.tab", "sjdbInfo.txt"]]:
+        if (ref / f).exists():
+            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+@pytest.mark.parametrize("case", ["se", "pe"])
+def test_sam_input(case, tmp_path):
+    """--readFilesType SAM SE|PE: records read back (reversed ones turned back), their attributes appended to the
+    BAM, SAM, transcriptome and Fastx outputs, and kept by BySJout."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", f"star_samin_{case}")
+    if case == "se":
+        extra = ["--outSAMtype", "BAM", "Unsorted", "--outReadsUnmapped", "Fastx", "--quantMode", "TranscriptomeSAM"]
+    else:
+        extra = ["--outSAMtype", "SAM", "--outFilterType", "BySJout"]
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / f"in_{case}.sam"), "--readFilesType", "SAM",
+          case.upper(), "--outFileNamePrefix", f"{tmp_path}/", "--outSAMunmapped", "Within", "--groupBases", "3000000",
+          *extra])
+    if case == "se":
+        for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+            assert records(tmp_path / f) == records(ref / f), f
+        assert (tmp_path / "Unmapped.out.mate1").read_bytes() == (ref / "Unmapped.out.mate1").read_bytes()
+    else:
+        def body(p):
+            return [x for x in p.read_text().splitlines() if not x.startswith("@")]
+
+        assert body(tmp_path / "Aligned.out.sam") == body(ref / "Aligned.out.sam")
+    assert (tmp_path / "SJ.out.tab").read_text() == (ref / "SJ.out.tab").read_text()
+
+
+@pytest.mark.parametrize("case", ["pe", "se", "bam"])
+def test_signal(case, tmp_path):
+    """--outWigType (bedGraph / wiggle, read1_5p / read2, stranded or not, RPM or raw) after mapping, and
+    --runMode inputAlignmentsFromBAM."""
+    from custar.cli import main
+
+    if case == "bam":
+        gdir, ref = need("star_sorted_pe", "star_wigbam")
+        main(["--runMode", "inputAlignmentsFromBAM", "--inputBAMfile", str(gdir / "Aligned.sortedByCoord.out.bam"),
+              "--outWigType", "bedGraph", "read2", "--outWigNorm", "None", "--outWigReferencesPrefix", "chr1",
+              "--outFileNamePrefix", f"{tmp_path}/"])
+    else:
+        gdir, ref = need("star_chr19_dense", f"star_wig_{case}")
+        reads = ["pe_1.fq", "pe_2.fq"] if case == "pe" else ["reads_se.fq"]
+        extra = ["--outWigType", "bedGraph"] if case == "pe" else \
+            ["--outWigType", "wiggle", "read1_5p", "--outWigStrand", "Unstranded", "--outWigNorm", "None"]
+        main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+              f"{tmp_path}/", "--outSAMtype", "BAM", "SortedByCoordinate", "--groupBases", "3000000", *extra])
+    names = sorted(p.name for p in ref.iterdir() if p.name.startswith("Signal"))
+    assert names
+    for f in names:
+        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+@pytest.mark.parametrize("case", ["wasp_se", "wasp_pe", "var_pe", "waspchim_pe"])
+def test_variants(case, tmp_path):
+    """--varVCFfile (vA, vG) and --waspOutputMode SAMtag (vW): the allele combinations remapped; with merged mates
+    (no variants), and with WithinBAM chimeras (the vW of the read before)."""
+    from custar.cli import main
+
+    reads = ["reads_se.fq"] if case == "wasp_se" else \
+        ["pechim_1.fq", "pechim_2.fq"] if case == "waspchim_pe" else ["pe_1.fq", "pe_2.fq"]
+    extra = {"wasp_se": ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--varVCFfile",
+                         str(DATA / "chr19_se.vcf"), "--waspOutputMode", "SAMtag", "--outSAMattributes", "NH", "HI",
+                         "AS", "nM", "vA", "vG", "--quantMode", "TranscriptomeSAM"],
+             "wasp_pe": ["--outSAMtype", "BAM", "Unsorted", "--varVCFfile", str(DATA / "chr19_pe.vcf"),
+                         "--waspOutputMode", "SAMtag", "--outSAMattributes", "NH", "HI", "AS", "nM", "NM", "vA", "vG",
+                         "vW", "--outSAMunmapped", "Within"],
+             "var_pe": ["--outSAMtype", "BAM", "Unsorted", "--varVCFfile", str(DATA / "chr19_pe.vcf"),
+                        "--outSAMattributes", "NH", "HI", "vG", "vA", "--peOverlapNbasesMin", "10"],
+             "waspchim_pe": ["--outSAMtype", "BAM", "Unsorted", "--chimOutType", "WithinBAM", "SoftClip",
+                             *ARRIBA.split(), "--varVCFfile", str(DATA / "chr19_pechim.vcf"), "--waspOutputMode",
+                             "SAMtag", "--outSAMattributes", "NH", "HI", "AS", "nM", "vA", "vG"]}[case]
+    gdir, ref = need("star_chr19_dense", f"star_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", *extra])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        if (ref / f).exists():
+            assert records(tmp_path / f) == records(ref / f), f
+
+
+@pytest.mark.parametrize("case", [("UniqueIdentical", "0", "UniqueIdentical"),
+                                  ("UniqueIdenticalNotMulti", "0", "UniqueIdenticalNotMulti"),
+                                  ("UniqueIdentical", "7", "m2")])
+def test_remove_duplicates(case, tmp_path):
+    """--runMode inputAlignmentsFromBAM --bamRemoveDuplicatesType: Processed.out.bam."""
+    from custar.cli import main
+
+    mode, nb, ref_name = case
+    src, ref = need("star_sorted_pe", f"star_dedup_{ref_name}")
+    main(["--runMode", "inputAlignmentsFromBAM", "--inputBAMfile", str(src / "Aligned.sortedByCoord.out.bam"),
+          "--bamRemoveDuplicatesType", mode, "--bamRemoveDuplicatesMate2basesN", nb, "--outFileNamePrefix",
+          f"{tmp_path}/"])
+    assert records(tmp_path / "Processed.out.bam") == records(ref / "Processed.out.bam")
+
+
+@pytest.mark.parametrize("case", ["nogtf", "dense", "sparse2", "cons"])
+def test_genome_generate(case, tmp_path):
+    """--runMode genomeGenerate: the genome, suffix array, SAindex and annotation files of STAR, byte for byte."""
+    from custar.cli import main
+
+    _, ref = need("chr19.fa", f"star_chr19_{case}")
+    args = ["--runMode", "genomeGenerate", "--genomeDir", str(tmp_path / "g"), "--genomeFastaFiles",
+            str(DATA / "chr19.fa"), "--genomeSAindexNbases", "11"]
+    if case == "cons":
+        args += ["--genomeConsensusFile", str(DATA / "chr19_consensus.tab")]
+    elif case != "nogtf":
+        args += ["--sjdbGTFfile", str(DATA / "chr19.gtf"), "--sjdbOverhang", "100", "--genomeSAsparseD",
+                 "2" if case == "sparse2" else "1"]
+    main(args)
+    for f in sorted(p.name for p in ref.iterdir()):
+        if f in ("Log.out", "genomeParameters.txt"):
+            continue
+        assert (tmp_path / "g" / f).read_bytes() == (ref / f).read_bytes(), f
+    mine = (tmp_path / "g" / "genomeParameters.txt").read_text().splitlines()[1:]
+    theirs = (ref / "genomeParameters.txt").read_text().splitlines()[1:]
+    paths = ("genomeFastaFiles", "sjdbGTFfile", "### ")  # (as given on the command line)
+    assert [x for x in mine if not x.startswith(paths)] == [x for x in theirs if not x.startswith(paths)]
+
+
+def test_lift_over(tmp_path):
+    """--runMode liftOver: the GTF lifted with a chain file, and the lines that cannot be."""
+    from custar.cli import main
+
+    _, ref = need("chr19.chain", "star_liftover")
+    main(["--runMode", "liftOver", "--genomeChainFiles", str(DATA / "chr19.chain"), "--sjdbGTFfile",
+          str(DATA / "chr19.gtf"), "--outFileNamePrefix", f"{tmp_path}/"])
+    for f in ["GTFliftOver_1.gtf", "GTFliftOver_1.gtf.unlifted"]:
+        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+def _run_cli(args, stdout_path):
+    """custar in a process of its own, its standard output into a file (--outStd)."""
+    import subprocess
+    import sys
+
+    import cupy as cp
+
+    cp.get_default_memory_pool().free_all_blocks()  # (the GPU memory this process keeps cached, for the child)
+    with open(stdout_path, "wb") as out:
+        subprocess.run([sys.executable, "-c", "import sys; from custar.cli import main; main(sys.argv[1:])", *args],
+                       stdout=out, check=True)
+
+
+def _same_header(a: str, b: str) -> None:
+    """The headers line by line, but for STAR's @PG line and the command lines."""
+    la, lb = a.splitlines(), b.splitlines()
+    assert len(la) == len(lb)
+    for x, y in zip(la, lb, strict=True):
+        if x.startswith("@CO\tuser command line:"):
+            assert y.startswith("@CO\tuser command line:")
+        elif x.startswith("@PG\tID:custar"):
+            assert y.startswith("@PG\tID:STAR")
+        else:
+            assert x == y
+
+
+@pytest.mark.parametrize("case", ["sam", "sorted"])
+def test_header_options(case, tmp_path):
+    """--outSAMheaderHD/PG/CommentFile (STAR's header order, SO:coordinate added to a given @HD), a read group,
+    --readNameSeparator, and the output on the standard output (--outStd SAM / BAM_SortedByCoordinate)."""
+    from bamrecords import header
+
+    gdir, ref = need("star_chr19_dense", f"star_hdr_{case}")
+    hdr = ["--outSAMheaderHD", "@HD", "VN:1.6", "SO:unsorted", "--outSAMheaderPG", "@PG", "ID:prev", "PN:aligner",
+           "--outSAMheaderCommentFile", str(DATA / "hdr_comments.txt"), "--outSAMattrRGline", "ID:g1", "SM:x"]
+    if case == "sam":
+        args = ["--readFilesIn", str(DATA / "reads_se.fq"), "--outSAMtype", "SAM", "--readNameSeparator", ":",
+                "--outStd", "SAM"]
+        out = "Aligned.out.sam"
+    else:
+        args = ["--readFilesIn", str(DATA / "pe_1.fq"), str(DATA / "pe_2.fq"), "--outSAMtype", "BAM",
+                "SortedByCoordinate", "--outStd", "BAM_SortedByCoordinate"]
+        out = "Aligned.sortedByCoord.out.bam"
+    _run_cli(["--genomeDir", str(gdir), "--outFileNamePrefix", f"{tmp_path}/", "--groupBases", "3000000",
+              *hdr, *args], tmp_path / "stdout")
+    assert not (tmp_path / out).exists()
+    if case == "sam":
+        mine, theirs = (tmp_path / "stdout").read_text(), (ref / out).read_text()
+        _same_header("".join(x + "\n" for x in mine.splitlines() if x.startswith("@")),
+                     "".join(x + "\n" for x in theirs.splitlines() if x.startswith("@")))
+        assert [x for x in mine.splitlines() if not x.startswith("@")] == \
+            [x for x in theirs.splitlines() if not x.startswith("@")]
+    else:
+        _same_header(header(tmp_path / "stdout"), header(ref / out))
+        assert records(tmp_path / "stdout") == records(ref / out)
+    assert (tmp_path / "SJ.out.tab").read_text() == (ref / "SJ.out.tab").read_text()
+
+
+def test_read_name_separator_none(tmp_path):
+    """--readNameSeparator none: the names of the pairs with their /1 and /2, the BAM file on the standard output."""
+    gdir, ref = need("star_chr19_dense", "star_namesep_pe")
+    _run_cli(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pe_1.fq"), str(DATA / "pe_2.fq"),
+              "--outFileNamePrefix", f"{tmp_path}/", "--groupBases", "3000000", "--outSAMtype", "BAM", "Unsorted",
+              "--readNameSeparator", "none", "--outStd", "BAM_Unsorted"], tmp_path / "stdout")
+    assert records(tmp_path / "stdout") == records(ref / "Aligned.out.bam")
+
+
+def test_two_pass_reads_n(tmp_path):
+    """--twopass1readsN: the 1st pass on the first reads only."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", "star_2pass1n_se")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), "--outFileNamePrefix",
+          f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--twopassMode", "Basic", "--twopass1readsN", "20000",
+          "--groupBases", "3000000"])
+    for f in ["_STARpass1/SJ.out.tab", "SJ.out.tab"]:
+        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+    assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+    assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == \
+        (ref / "Log.final.out").read_text().splitlines()[5:]
+
+
+ADDSEQ = {
+    "se": ("star_chr19_dense", ["reads_se.fq"], ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate"]),
+    "nogtf_pe": ("star_chr19_nogtf", ["pe_1.fq", "pe_2.fq"], ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate"]),
+    "keeponly_se": ("star_chr19_dense", ["reads_se.fq"],
+                    ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within",
+                     "--outSAMfilter", "KeepOnlyAddedReferences"]),
+    "keepall_pe": ("star_chr19_dense", ["pe_1.fq", "pe_2.fq"],
+                   ["--outSAMtype", "BAM", "Unsorted", "--outSAMunmapped", "Within", "KeepPairs", "--quantMode",
+                    "TranscriptomeSAM", "GeneCounts", "--outSAMfilter", "KeepAllAddedReferences"]),
+    "2pass_se": ("star_chr19_dense", ["reads_se.fq"],
+                 ["--outSAMtype", "BAM", "Unsorted", "--twopassMode", "Basic", "--sjdbInsertSave", "All"]),
+}
+
+
+@pytest.mark.parametrize("case", list(ADDSEQ))
+def test_added_sequences(case, tmp_path):
+    """--genomeFastaFiles at the mapping step (the sequences inserted into the loaded genome, its SA and SAindex),
+    with --outSAMfilter, the transcriptome, and the 2-pass genome built on it (byte for byte)."""
+    from bamrecords import header
+
+    from custar.cli import main
+
+    gname, reads, opts = ADDSEQ[case]
+    gdir, ref = need(gname, f"star_addseq_{case}")
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", "--genomeFastaFiles", str(DATA / "extra1.fa"),
+          str(DATA / "extra2.fa"), *opts])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
+        if (ref / f).exists():
+            assert records(tmp_path / f) == records(ref / f), f
+    _same_header(header(tmp_path / "Aligned.out.bam"), header(ref / "Aligned.out.bam"))
+    for f in ["SJ.out.tab", "ReadsPerGene.out.tab", "_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab",
+              "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex"]:
+        if (ref / f).exists():
+            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+    assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == \
+        (ref / "Log.final.out").read_text().splitlines()[5:]
+
+
+PACKED = {
+    "se_dense": ("star_chr19_dense", ["reads_se.fq"], "oracle_se_dense", []),
+    "pe_sparse": ("star_chr19_sparse2", ["pe_1.fq", "pe_2.fq"], "star_sparse_pe", []),
+    "2pass_pe": ("star_chr19_dense", ["pe_1.fq", "pe_2.fq"], "star_2pass_pe",
+                 ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--twopassMode", "Basic",
+                  "--sjdbInsertSave", "All"]),
+    "addseq_se": ("star_chr19_dense", ["reads_se.fq"], "star_addseq_se",
+                  ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--genomeFastaFiles",
+                   str(DATA / "extra1.fa"), str(DATA / "extra2.fa")]),
+    "chimbam_pe": ("star_chr19_dense", ["pechim_1.fq", "pechim_2.fq"], "star_chimbam_pe",
+                   ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within",
+                    "--quantMode", "GeneCounts", "--chimOutType", "WithinBAM", "HardClip", "Junctions",
+                    "--outSAMattributes", "NH", "HI", "AS", "nM", "ch", *ARRIBA.split()]),
+}
+
+
+@pytest.mark.parametrize("case", list(PACKED))
+def test_packed_genome(case, tmp_path):
+    """--genomePacked: the genome as 2 bits per base on the GPU gives STAR's outputs (also when junctions or
+    sequences are inserted into it, which unpacks and packs it again)."""
+    from custar.cli import main
+
+    gname, reads, ref, opts = PACKED[case]
+    gdir, rd = need(gname, ref)
+    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
+          f"{tmp_path}/", "--groupBases", "3000000", "--genomePacked", *opts])
+    for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
+        if (rd / f).exists() and (tmp_path / f).exists():
+            assert records(tmp_path / f) == records(rd / f), f
+    for f in ["SJ.out.tab", "Chimeric.out.junction", "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex"]:
+        if (rd / f).exists():
+            assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
