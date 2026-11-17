@@ -847,12 +847,13 @@ def test_two_pass_from_stdin(tmp_path):
 
 def test_groups_split_when_out_of_gpu_memory(tmp_path):
     """A group that does not fit in GPU memory is aligned in pieces of its reads, with the same output (the CuPy pool
-    capped at 6 GiB in a process of its own: the 8 Mb group of pairs takes about 18 GiB)."""
+    capped at 4 GiB in a process of its own: the 8 Mb group of pairs takes about 18 GiB in one chunk, and its chunks
+    do not all fit in 4 GiB)."""
     import subprocess
     import sys
 
     gdir, ref = need("star_chr19_dense", "star_bysj_pe")
-    code = ("import sys, cupy as cp; cp.get_default_memory_pool().set_limit(size=6 * 2**30); "
+    code = ("import sys, cupy as cp; cp.get_default_memory_pool().set_limit(size=4 * 2**30); "
             "from custar.cli import main; main(sys.argv[1:])")
     p = subprocess.run([sys.executable, "-c", code, "--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pe_1.fq"),
                         str(DATA / "pe_2.fq"), "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM",
