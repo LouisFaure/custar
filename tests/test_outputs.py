@@ -845,21 +845,22 @@ def test_two_pass_from_stdin(tmp_path):
         assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
 
 
-def test_groups_split_when_out_of_gpu_memory(tmp_path):
-    """A group that does not fit in GPU memory is aligned in pieces of its reads, with the same output (the CuPy pool
-    capped at 4 GiB in a process of its own: the 8 Mb group of pairs takes about 18 GiB in one chunk, and its chunks
-    do not all fit in 4 GiB)."""
+@pytest.mark.parametrize("gib, split", [(3, True), (4, False)])
+def test_groups_split_when_out_of_gpu_memory(gib, split, tmp_path):
+    """The CuPy pool capped in a process of its own (the 8 Mb group of pairs takes about 18 GiB in one chunk): in
+    4 GiB the group stitches in chunks; in 3 GiB its packed transcripts do not fit with the rest, and it is aligned
+    in pieces of its reads. The same output either way."""
     import subprocess
     import sys
 
     gdir, ref = need("star_chr19_dense", "star_bysj_pe")
-    code = ("import sys, cupy as cp; cp.get_default_memory_pool().set_limit(size=4 * 2**30); "
+    code = (f"import sys, cupy as cp; cp.get_default_memory_pool().set_limit(size={gib} * 2**30); "
             "from custar.cli import main; main(sys.argv[1:])")
     p = subprocess.run([sys.executable, "-c", code, "--genomeDir", str(gdir), "--readFilesIn", str(DATA / "pe_1.fq"),
                         str(DATA / "pe_2.fq"), "--outFileNamePrefix", f"{tmp_path}/", "--outSAMtype", "BAM",
                         "Unsorted", "SortedByCoordinate", "--outFilterType", "BySJout", "--quantMode", "GeneCounts",
                         "--outSAMunmapped", "Within"], capture_output=True, text=True, check=True)
-    assert "did not fit in GPU memory" in p.stderr
+    assert ("did not fit in GPU memory" in p.stderr) == split
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["SJ.out.tab", "ReadsPerGene.out.tab"]:

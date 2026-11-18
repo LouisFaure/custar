@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import _kernels as K
-from .align import BLOCK, align_batch, prepare, wasp_types
+from .align import BLOCK, StitchTooBig, align_batch, prepare, wasp_types
 from .bamout import BamWriter
 from .chimeric import junction_lines, sam_lines
 from .fastq import ReadBatch, read_groups, separators, trim_names
@@ -450,7 +450,7 @@ def _align(g, batch, paired: bool, opt, **kw):
 
     try:
         return align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, **kw)
-    except cp.cuda.memory.OutOfMemoryError as e:
+    except (cp.cuda.memory.OutOfMemoryError, StitchTooBig) as e:
         raise _TooBig from e
     except cp.cuda.driver.CUDADriverError as e:  # a kernel launch without room for its local memory
         if "OUT_OF_MEMORY" not in str(e):

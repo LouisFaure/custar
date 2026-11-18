@@ -481,15 +481,16 @@ STITCH_CHUNK_BYTES = None  # room for transcripts reserved at once in stitching 
 STITCH_FREE_SHARE = 0.25  # of the GPU's free memory, when STITCH_CHUNK_BYTES is None
 
 
-def _stitch_budget(release: bool = False) -> int:
-    """A share of the free GPU memory (within the pool's limit, if any). release: the pool's free blocks are given
-    back first and not counted; the pieces of the pool left free between live arrays do not hold a large buffer, so
-    counting them overstates what the chunks can get (without release they count, for the many small launches of
-    _sub_slices)."""
+class StitchTooBig(MemoryError):
+    """The transcripts of a group will not fit in GPU memory once packed (projected from its first chunks)."""
+
+
+def _gpu_free(release: bool = False) -> int:
+    """The free GPU memory, within the pool's limit if any. release: the pool's free blocks are given back first and
+    not counted; the pieces of the pool left free between live arrays do not hold a large buffer, so counting them
+    overstates what a new buffer can get (without release they count: the buffers are already there, or small)."""
     import cupy as cp
 
-    if STITCH_CHUNK_BYTES is not None:
-        return STITCH_CHUNK_BYTES
     pool = cp.get_default_memory_pool()
     if release:
         pool.free_all_blocks()
@@ -498,7 +499,16 @@ def _stitch_budget(release: bool = False) -> int:
         free, held = cp.cuda.runtime.memGetInfo()[0] + pool.free_bytes(), pool.used_bytes()
     if pool.get_limit():  # (a pool capped below the GPU)
         free = min(free, pool.get_limit() - held)
-    return max(int(free * STITCH_FREE_SHARE), 1 << 28)
+    return max(free, 0)
+
+
+def _stitch_budget(release: bool = False, own: int = 0) -> int:
+    """A share of the free GPU memory (_gpu_free), with the own bytes the caller holds and can reuse. No floor: what
+    is not there is not there (the chunks and the launches take one read or job at least; past that, the group is
+    split)."""
+    if STITCH_CHUNK_BYTES is not None:
+        return STITCH_CHUNK_BYTES
+    return int((_gpu_free(release) + own) * STITCH_FREE_SHARE)
 
 
 def _room_per_read(reads: Reads, waoff, nW, nW2, WS, opt: StarOptions):
@@ -527,7 +537,9 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
     room for transcripts (a share of the free GPU memory), their packed transcripts put together: the same result,
     the GPU memory of the room for one chunk only. Each chunk repeats stitching's rounds, so a group that fits is
     one chunk. The chunks' first room is one buffer, allocated once: allocated again for each chunk, it would have to
-    fit between the packed transcripts of the chunks before it."""
+    fit between the packed transcripts of the chunks before it. The budget is read again before each chunk (the
+    packed transcripts take the free memory up): the chunks get smaller, and the buffer too once it is more than
+    twice what the budget allows."""
     import cupy as cp
 
     n = len(reads)
@@ -536,18 +548,34 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
     budget = _stitch_budget(release=True)
     if not n or cum[-1] <= budget:  # one chunk: nothing to gain from packing
         return stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, compact=False)
-    edges = [0]
+
+    def end(a, room):
+        z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + room, side="right"))
+        return min(max(z, a + 1), n)
+
+    edges = [0]  # (the chunks at this budget: the buffer for the largest)
     while edges[-1] < n:
-        a = edges[-1]
-        z = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
-        edges.append(min(max(z, a + 1), n))
+        edges.append(end(edges[-1], budget))
     ends = cum[np.array(edges[1:]) - 1]
     arena = cp.empty(max(int(np.max(np.diff(ends, prepend=0))), 1), dtype=cp.uint8)
     jobs_l, outs_l, sp_l, ip_l, caps_l, bufs = [], [], [], [], [], []
     win_job = cp.full(max(nwin, 1), -1, dtype=cp.int32)
     nj = 0
-    for a, b in zip(edges[:-1], edges[1:], strict=True):
+    a = 0
+    packed = 0  # bytes of the packed transcripts so far
+    while a < n:
+        if a and float(cum[-1] - cum[a - 1]) * packed / max(float(cum[a - 1]), 1.0) > \
+                (_gpu_free() + arena.nbytes) * (1 - STITCH_FREE_SHARE):
+            # the rest's transcripts, packed as the ones so far, would leave too little to stitch them: chunks ever
+            # smaller, then out of memory all the same
+            raise StitchTooBig
+        room = min(arena.nbytes, _stitch_budget(own=arena.nbytes))
+        if room < arena.nbytes // 2:  # (its block split: the rest is free for the packed transcripts)
+            arena = None
+            arena = cp.empty(max(room, 1), dtype=cp.uint8)
+        b = end(a, arena.nbytes)
         j, wj, o, sl = stitch(reads, WC, waoff, nW, nW2, WA, WS, wapos, opt, read_range=(a, b), arena=arena)
+        a = b
         m = int(cp.count_nonzero(wj >= 0))
         if m:
             win_job = cp.where(wj >= 0, wj + nj, win_job).astype(cp.int32)
@@ -557,6 +585,7 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
             ip_l.append(sl.idxptr[:m])
             caps_l.append(sl.caps[:m])
             bufs += sl.buffers
+            packed += sum(int(x.nbytes) for x in sl.buffers)
             nj += m
         del j, wj, o, sl
     del arena
@@ -567,9 +596,10 @@ def stitch_chunked(reads: Reads, WC, waoff, nW, nW2, WA, WS, wapos, opt: StarOpt
     return cat(jobs_l), win_job, cat(outs_l), Slots(bufs, cat(sp_l), cat(ip_l), cat(caps_l))
 
 
-def _sub_slices(na, frame_bytes: int) -> list:
-    """The launches of stitch_subtrees over jobs whose windows have na aligns: (start, end) of at most SUB_SLICE jobs
-    whose GPU memory (DFS scratch, leaf pool, branches left, the leaves packed) stays within the stitching budget.
+def _sub_slices(na, frame_bytes: int):
+    """The launches of stitch_subtrees over jobs whose windows have na aligns, as they come: (start, end) of at most
+    SUB_SLICE jobs whose GPU memory (DFS scratch, leaf pool, branches left, the leaves packed) stays within the
+    stitching budget.
     A heavy window can make a million jobs, each with the scratch of all its aligns: the memory of a launch does not
     shrink with the group's reads."""
     import cupy as cp
@@ -577,14 +607,12 @@ def _sub_slices(na, frame_bytes: int) -> list:
     n = int(na.size)
     per = na.astype(cp.int64) * (WINA_BYTES + frame_bytes) + frame_bytes + 2 * SUB_POOL * 16 + 52 * 16 + 64
     cum = cp.cumsum(per).get()
-    budget = _stitch_budget()
-    out, a = [], 0
-    while a < n:
-        b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
+    a = 0
+    while a < n:  # (the budget read again for each launch: the leaves of the ones before stay)
+        b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + _stitch_budget(), side="right"))
         b = min(max(b, a + 1), a + SUB_SLICE, n)
-        out.append((a, b))
+        yield a, b
         a = b
-    return out
 
 
 def _children(j, depth, key, nwa):
