@@ -888,11 +888,15 @@ def chim_bytes() -> int:
     return int(out[0])
 
 
+CHIM_MULT_BYTES = None  # GPU memory of chimeric_mult's ranges of reads; None: the stitching budget
+
+
 def chimeric_mult(reads: Reads, res, nW2, waoff, win_job, outs, slots: Slots, skip=None, merged: bool = False):
     """chimericDetectionMult (--chimMultimapNmax > 0) for every read: the chimeric reads, their ChimMRec records
     (chimN per read, one after the other) and the offset of each read's first record. skip: reads not to look at;
     merged: the reads are merged mates (chimericDetectionPEmerged: no gate on their own score). The pairs of
-    transcripts are sifted in parallel first (chim_mult_pairs), then each read's scan runs over the pairs left."""
+    transcripts are sifted in parallel first (chim_mult_pairs), then each read's scan runs over the pairs left. In
+    ranges of reads within the budget (each read's scan is its own): the same records, in the same order."""
     import cupy as cp
 
     n = len(reads)
@@ -902,33 +906,55 @@ def chimeric_mult(reads: Reads, res, nW2, waoff, win_job, outs, slots: Slots, sk
     K.kernel("chim_mult_ntr")(_grid(n), (BLOCK,), (np.int32(n), res, nW2, waoff, win_job, outs, slots.slotptr,
                                                    reads.rlen0, reads.rlen1, skip, np.int32(merged), ntr, mnc))
     tr_off = _scan(ntr[:n])
-    nf = int(tr_off[-1])
-    m = max(nf, 1)
-    ftr, fro = cp.empty(m, cp.uint64), cp.empty(2 * m, cp.uint64)
-    fread, fstr, fsc, fok = cp.empty(m, cp.uint32), cp.empty(m, cp.uint32), cp.empty(m, cp.int32), cp.empty(m, cp.uint8)
-    K.kernel("chim_mult_flat")(_grid(n), (BLOCK,), (np.int32(n), tr_off, nW2, waoff, win_job, outs, slots.slotptr,
-                                                    slots.idxptr, reads.Lread, reads.rlen0, reads.rlen1, ftr, fread,
-                                                    fro, fstr, fsc, fok))
-    pairs = K.kernel("chim_mult_pairs")
-    ccount = cp.zeros(m, dtype=cp.uint32)
-    gate = (fro, fstr, fsc, fok, reads.rlen0, reads.rlen1, mnc)
-    pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), tr_off, fread, *gate, ccount, 0, 0))
-    coff = _scan(ccount[:nf])
-    cq = cp.empty(max(int(coff[-1]), 1), dtype=cp.uint32)
-    pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), tr_off, fread, *gate, ccount, coff, cq))
-    del ccount, fread, fok
-    count = cp.zeros(max(n, 1), dtype=cp.uint32)
-    k = K.kernel("chim_mult")
-    common = (tr_off, ftr, fro, fstr, fsc, coff, cq, mnc, reads.R0, reads.R2, reads.roff, reads.Lread, reads.rlen0,
-              reads.rlen1, np.int32(merged))
-    k(_grid(n), (BLOCK,), (np.int32(n), 0, *common, count, 0, 0))
-    cand = cp.flatnonzero(count[:n]).astype(cp.uint32)
-    rec_off = _scan(count[cand].astype(cp.uint64))
     size = _sizeof("chim_mult_sizes")
-    recs = cp.empty(max(int(rec_off[-1]), 1) * size, dtype=cp.uint8)
-    if cand.size:
-        k(_grid(int(cand.size)), (BLOCK,), (np.int32(cand.size), cand, *common, count, rec_off, recs))
-    return cand, recs[: int(rec_off[-1]) * size], rec_off
+    # ranges of reads whose flat transcripts (41 bytes each) and pairs through the gates (4 bytes each, at most
+    # t(t-1)/2 for a read of t transcripts: thousands of transcripts make millions) fit in the budget
+    t = ntr[:n].astype(cp.int64)
+    cum = cp.cumsum(41 * t + 2 * t * cp.maximum(t - 1, 0)).get() if n else np.zeros(0, np.int64)
+    budget = CHIM_MULT_BYTES if CHIM_MULT_BYTES is not None else _stitch_budget()
+    del t
+    count = cp.zeros(max(n, 1), dtype=cp.uint32)
+    cands, recs_l = [], []
+    k = K.kernel("chim_mult")
+    pairs = K.kernel("chim_mult_pairs")
+    a = 0
+    while a < n:
+        b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
+        b = min(max(b, a + 1), n)
+        lo, hi = int(tr_off[a]), int(tr_off[b])
+        if hi > lo:  # (the reads outside [a, b) have no transcripts in the range's offsets)
+            off = cp.minimum(cp.maximum(tr_off, cp.uint64(lo)), cp.uint64(hi)) - cp.uint64(lo)
+            nf = hi - lo
+            ftr, fro = cp.empty(nf, cp.uint64), cp.empty(2 * nf, cp.uint64)
+            fread, fstr, fsc = cp.empty(nf, cp.uint32), cp.empty(nf, cp.uint32), cp.empty(nf, cp.int32)
+            fok = cp.empty(nf, cp.uint8)
+            K.kernel("chim_mult_flat")(_grid(b), (BLOCK,), (np.int32(b), off, nW2, waoff, win_job, outs,
+                                                            slots.slotptr, slots.idxptr, reads.Lread, reads.rlen0,
+                                                            reads.rlen1, ftr, fread, fro, fstr, fsc, fok))
+            ccount = cp.zeros(nf, dtype=cp.uint32)
+            gate = (fro, fstr, fsc, fok, reads.rlen0, reads.rlen1, mnc)
+            pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), off, fread, *gate, ccount, 0, 0))
+            coff = _scan(ccount)
+            cq = cp.empty(max(int(coff[-1]), 1), dtype=cp.uint32)
+            pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), off, fread, *gate, ccount, coff, cq))
+            del ccount, fread, fok
+            common = (off, ftr, fro, fstr, fsc, coff, cq, mnc, reads.R0, reads.R2, reads.roff, reads.Lread,
+                      reads.rlen0, reads.rlen1, np.int32(merged))
+            cnt = cp.zeros(b, dtype=cp.uint32)
+            k(_grid(b), (BLOCK,), (np.int32(b), 0, *common, cnt, 0, 0))
+            count[a:b] = cnt[a:]
+            cand = (cp.flatnonzero(cnt[a:]) + a).astype(cp.uint32)
+            ro = _scan(cnt[cand].astype(cp.uint64))
+            recs = cp.empty(max(int(ro[-1]), 1) * size, dtype=cp.uint8)
+            if cand.size:
+                k(_grid(int(cand.size)), (BLOCK,), (np.int32(cand.size), cand, *common, cnt, ro, recs))
+                cands.append(cand)
+                recs_l.append(recs[: int(ro[-1]) * size])
+            del off, ftr, fro, fstr, fsc, coff, cq, common, cnt, recs
+        a = b
+    cand = cp.concatenate(cands) if cands else cp.zeros(0, cp.uint32)
+    recs = cp.concatenate(recs_l) if recs_l else cp.empty(0, cp.uint8)
+    return cand, recs, _scan(count[cand].astype(cp.uint64))
 
 
 @cache

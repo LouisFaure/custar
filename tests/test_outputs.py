@@ -419,11 +419,17 @@ FUSION = ("--chimSegmentMin 12 --chimJunctionOverhangMin 8 --chimOutJunctionForm
           "--alignInsertionFlush Right --alignSplicedMateMapLminOverLmate 0 --alignSplicedMateMapLmin 30")
 
 
-@pytest.mark.parametrize("case", ["se", "pe"])
-def test_chimeric_mult(case, tmp_path):
+@pytest.mark.parametrize("case", ["se", "pe", "se_ranges", "pe_ranges"])
+def test_chimeric_mult(case, tmp_path, monkeypatch):
     """--chimMultimapNmax > 0 (chimericDetectionMult, STAR-Fusion's options): the 20 columns of
-    Chimeric.out.junction."""
+    Chimeric.out.junction (_ranges: the reads in ranges of 1 MiB, a read with thousands of transcripts in one of its
+    own)."""
+    from custar import align
     from custar.cli import main
+
+    case, _, ranges = case.partition("_")
+    if ranges:
+        monkeypatch.setattr(align, "CHIM_MULT_BYTES", 1 << 20)
 
     reads = ["reads_se.fq"] if case == "se" else ["pechim_1.fq", "pechim_2.fq"]
     extra = [] if case == "se" else ["--outSAMattrRGline", "ID:GRPundef"]
