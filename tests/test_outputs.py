@@ -951,6 +951,55 @@ def test_bgzf_blocks_on_the_host():
         assert isizes(host) == isizes(gpu)
 
 
+def test_bam_writer_without_gpu_room(tmp_path, monkeypatch):
+    """The writer when the GPU has no room to compress: the pool out of memory, a kernel launch out of memory, or
+    nvCOMP failing (its allocations) take the piece to zlib on the host; a full pool for the incomplete block's
+    bytes too. The file holds the bytes written, in order."""
+    import gzip
+
+    import cupy as cp
+    import numpy as np
+
+    from custar import bamout
+    from custar.bamout import BamWriter
+
+    real, calls = bamout.bgzf_blocks, [0]
+    errors = [None, cp.cuda.memory.OutOfMemoryError(1 << 30, 0, 0), cp.cuda.driver.CUDADriverError(2),
+              RuntimeError("nvCOMP Deflate compression failed on some chunks")]
+
+    def flaky(data, level):
+        e = errors[calls[0] % len(errors)]
+        calls[0] += 1
+        if e is not None:
+            raise e
+        return real(data, level)
+
+    monkeypatch.setattr(bamout, "PIECE_BYTES", 4 * 65280)
+    monkeypatch.setattr(bamout, "bgzf_blocks", flaky)
+    rng = np.random.default_rng(1)
+    parts = [rng.integers(0, 8, int(n), dtype=np.uint8) for n in (17, 65280, 3, 900_001, 65279, 2_000_000, 1)]
+    with BamWriter(tmp_path / "a.bam") as w:
+        for p in parts:
+            w.write(cp.asarray(p))
+    assert calls[0] >= 8  # (each kind twice)
+    assert gzip.decompress((tmp_path / "a.bam").read_bytes()) == b"".join(p.tobytes() for p in parts)
+
+    monkeypatch.setattr(bamout, "bgzf_blocks", real)
+    pool = cp.get_default_memory_pool()
+    d = [cp.asarray(p) for p in parts]
+    cp.cuda.Device().synchronize()
+    w = BamWriter(tmp_path / "b.bam")
+    pool.free_all_blocks()
+    pool.set_limit(size=pool.used_bytes())  # nothing more for the writer
+    try:
+        for x in d:
+            w.write(x)
+        w.close()
+    finally:
+        pool.set_limit(size=0)
+    assert gzip.decompress((tmp_path / "b.bam").read_bytes()) == b"".join(p.tobytes() for p in parts)
+
+
 def test_bam_writer_keeps_short_writes(tmp_path):
     """Bytes shorter than a BGZF block (the header) wait in the writer, copied on its stream: the writer is done with
     the caller's bytes before it lets them go, even while its stream is late (busy here; under another process's
