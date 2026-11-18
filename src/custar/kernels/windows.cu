@@ -117,6 +117,104 @@ __device__ int createExtendWindowsWithAlign(WinC* WC, u32& nW, u32 cap, bool& ov
     return 0;
 }
 
+// createExtendWindowsWithAlign by a warp: the three scans of the window list (the window of the bin, the nearest
+// window end on the left, the nearest window start on the right) shared by its lanes, the first window in the list
+// winning ties as in the loops above; every lane gets the same result, lane 0 writes WC. For the reads with
+// hundreds of windows and thousands of aligns, whose thread alone held a launch for tens of ms.
+#define WARP_ALL 0xffffffffu
+
+__device__ __forceinline__ void warp_best(u64& key, u32& win, bool larger) {  // (larger or smaller key, then lower win)
+    for (int o = 16; o; o >>= 1) {
+        u64 k2 = __shfl_xor_sync(WARP_ALL, key, o);
+        u32 w2 = __shfl_xor_sync(WARP_ALL, win, o);
+        bool take = w2 != NO_WIN &&
+                    (win == NO_WIN || (larger ? k2 > key : k2 < key) || (k2 == key && w2 < win));
+        if (take) {
+            key = k2;
+            win = w2;
+        }
+    }
+}
+
+__device__ int createExtendWindowsWithAlignWarp(WinC* WC, u32& nW, u32 cap, bool& overflow, u64 a1, u32 aStr,
+                                                u32 lane) {
+    u64 aBin = (a1 >> gen.winBinNbits);
+    u64 iBinLeft = aBin, iBinRight = aBin;
+    u64 lo = aBin > gen.winAnchorDistNbins ? aBin - gen.winAnchorDistNbins : 0;
+    u64 hi = min_(aBin + gen.winAnchorDistNbins + 1, gen.winBinN);  // exclusive
+    u32 own = NO_WIN, lw = NO_WIN, rw = NO_WIN;
+    u64 le = 0, rs = 0;
+    for (u32 i = lane; i < nW; i += 32) {
+        WinC w = WC[i];
+        if (w.Str != aStr) continue;
+        if (own == NO_WIN && w.gStart <= aBin && aBin <= w.gEnd) own = i;
+        if (w.gStart > w.gEnd) continue;
+        if (w.gEnd < aBin && w.gEnd >= lo && (lw == NO_WIN || w.gEnd > le)) {
+            le = w.gEnd;
+            lw = i;
+        }
+        if (w.gStart > aBin && w.gStart < hi && (rw == NO_WIN || w.gStart < rs)) {
+            rs = w.gStart;
+            rw = i;
+        }
+    }
+    for (int o = 16; o; o >>= 1) own = min_(own, __shfl_xor_sync(WARP_ALL, own, o));
+    if (own != NO_WIN) return 0;
+    warp_best(le, lw, true);
+    u32 iWin = NO_WIN, iWinRight = NO_WIN;
+    bool flagMergeLeft = false;
+    if (aBin > 0 && lw != NO_WIN) flagMergeLeft = chrBinOf(le) == chrBinOf(aBin);
+    if (flagMergeLeft) {
+        iWin = lw;
+        iBinLeft = WC[iWin].gStart;
+        __syncwarp();
+        if (lane == 0) WC[iWin].gEnd = aBin;
+        __syncwarp();
+    }
+    bool flagMergeRight = false;
+    if (aBin + 1 < gen.winBinN) {
+        // (the right scan skips iWin: a window ending left of aBin never starts right of it, so the scan above holds)
+        warp_best(rs, rw, false);
+        if (rw != NO_WIN) flagMergeRight = chrBinOf(rs) == chrBinOf(aBin);
+        if (flagMergeRight) {
+            iBinRight = WC[rw].gEnd;
+            iWinRight = rw;
+            if (!flagMergeLeft) iWin = rw;
+        }
+    }
+    if (!flagMergeLeft && !flagMergeRight) {
+        if (nW >= cap) {
+            overflow = true;
+            return 1;
+        }
+        iWin = nW;
+        if (lane == 0) {
+            WC[iWin].Chr = (u32)chrBinOf(aBin);
+            WC[iWin].Str = aStr;
+            WC[iWin].gEnd = WC[iWin].gStart = aBin;
+        }
+        ++nW;
+        __syncwarp();
+        if (nW >= par.alignWindowsPerReadNmax) {
+            overflow = true;
+            nW = 0xFFFFFFFFu;
+            return 1;
+        }
+    } else {
+        __syncwarp();
+        if (lane == 0) {
+            WC[iWin].gStart = iBinLeft;
+            WC[iWin].gEnd = iBinRight;
+            if (flagMergeLeft && flagMergeRight) {
+                WC[iWinRight].gStart = 1;
+                WC[iWinRight].gEnd = 0;
+            }
+        }
+        __syncwarp();
+    }
+    return 0;
+}
+
 // sjAlignSplit
 __device__ __forceinline__ bool sjAlignSplit(u64 a1, u64 aLength, u64& a1D, u64& aLengthD, u64& a1A, u64& aLengthA,
                                              u64& isj) {
@@ -209,6 +307,69 @@ extern "C" __global__ void create_windows(const PieceC* PCall, const u64* pcoff,
         overflow[t] = ovf ? 1 : 0;
     }
     nWout[t] = nW;
+}
+
+// create_windows with a warp per read (rows: the reads; their windows' room as in create_windows), for the reads
+// that need more than the first pass's room: the same windows, the scans of the window list shared by the lanes
+extern "C" __global__ void create_windows_warp(const PieceC* PCall, const u64* pcoff, const SeedOut* seeds,
+                                               const u32* Lreads, const u32* rows, int n, WinC* WCall,
+                                               const u64* wcoff, u32* nWout, u32* overflow) {
+    long long k = ((long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    u32 lane = threadIdx.x % 32;
+    if (k >= n) return;  // (the whole warp)
+    u32 t = rows[k];
+    SeedOut so = seeds[t];
+    if (so.mapMarker != 0 || so.overflow) {
+        if (lane == 0) nWout[t] = 0;
+        return;
+    }
+    u64 Lread = Lreads[t];
+    const PieceC* PC = PCall + pcoff[t];
+    WinC* WC = WCall + wcoff[t];
+    u32 cap = (u32)(wcoff[t + 1] - wcoff[t]);
+    u32 nW = 0;
+    bool ovf = false;
+    for (u32 iP = 0; iP < so.nP; iP++) {
+        PieceC p = PC[iP];
+        if (p.Nrep > par.winAnchorMultimapNmax) continue;
+        for (u64 iSA = p.SAstart; iSA <= p.SAend; iSA++) {
+            u64 a1, aRstart;
+            u32 aStr;
+            align_at(p, iSA, Lread, a1, aStr, aRstart);
+            if (a1 >= gen.sjGstart) {
+                u64 a1D, aLengthD, a1A, aLengthA, sj1;
+                if (sjAlignSplit(a1, p.Length, a1D, aLengthD, a1A, aLengthA, sj1)) {
+                    if (createExtendWindowsWithAlignWarp(WC, nW, cap, ovf, a1D, aStr, lane)) break;
+                    if (createExtendWindowsWithAlignWarp(WC, nW, cap, ovf, a1A, aStr, lane)) break;
+                }
+            } else {
+                if (createExtendWindowsWithAlignWarp(WC, nW, cap, ovf, a1, aStr, lane)) break;
+            }
+        }
+        if (ovf) break;
+    }
+    // flanks (each window's own)
+    u32 nf = nW == 0xFFFFFFFFu ? 0 : nW;
+    for (u32 iWin = lane; iWin < nf; iWin += 32) {
+        if (WC[iWin].gStart <= WC[iWin].gEnd) {
+            u64 wb = WC[iWin].gStart;
+            for (u64 ii = 0; ii < gen.winFlankNbins && wb > 0 && chrBinOf(wb - 1) == WC[iWin].Chr; ii++) wb--;
+            WC[iWin].gStart = wb;
+            wb = WC[iWin].gEnd;
+            for (u64 ii = 0; ii < gen.winFlankNbins && wb + 1 < gen.winBinN && chrBinOf(wb + 1) == WC[iWin].Chr; ii++)
+                wb++;
+            WC[iWin].gEnd = wb;
+        }
+    }
+    if (lane == 0) {
+        if (nW == 0xFFFFFFFFu) {
+            overflow[t] = 2;  // alignWindowsPerReadNmax
+            nW = 0;
+        } else {
+            overflow[t] = ovf ? 1 : 0;
+        }
+        nWout[t] = nW;
+    }
 }
 
 __device__ __forceinline__ void wa_set(WinA& w, u64 aRstart, u64 aLength, u64 a1, u64 aNrep, bool aAnchor, u64 aFrag,

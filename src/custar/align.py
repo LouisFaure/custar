@@ -177,8 +177,10 @@ def windows(reads: Reads, PC, pcoff, seeds, g: Genome, opt: StarOptions):
         WC2 = cp.empty(int(wcoff2[-1]) * WINC_BYTES, dtype=cp.uint8)
         _copy_rows(WC, wcoff, WC2, wcoff2, WINC_BYTES)
         WC, wcoff = WC2, wcoff2
-        create(_grid(int(rows.size)), (BLOCK,),
-               (PC, pcoff, seeds, reads.Lread, rows, np.int32(rows.size), WC, wcoff, nW, over))
+        # (a warp per read: these reads have up to alignWindowsPerReadNmax windows, each align scans them)
+        K.kernel("create_windows_warp")(_grid(int(rows.size) * 32), (BLOCK,),
+                                        (PC, pcoff, seeds, reads.Lread, rows, np.int32(rows.size), WC, wcoff, nW,
+                                         over))
     waoff = _scan(nW)
     nwin = int(waoff[-1])
     wacap = cp.full(n, WA_CAP, dtype=cp.uint32)
