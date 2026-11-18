@@ -901,33 +901,80 @@ def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, ca
         assert records(tmp_path / f) == records(rd / f), f
 
 
-@pytest.mark.parametrize("case", ["pe", "chimbam", "peov"])
+@pytest.mark.parametrize("case", ["pe", "se", "chimbam", "chimmult", "peov", "wasp"])
 def test_stitching_in_chunks(case, tmp_path, monkeypatch):
-    """Stitching in many chunks of reads (the room for transcripts of each chunk, then packed) gives STAR's output."""
+    """Stitching in many chunks of reads (the room for transcripts of each chunk, then packed) gives STAR's output:
+    single-end and paired reads, chimeric detection (old and Mult), merged mates, WASP (its remapping stitches in
+    chunks too)."""
     from custar import align
     from custar.cli import main
 
-    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 2 << 30)  # 2-3 chunks a group of these reads
-    if case == "pe":
-        reads, ref, opts = ["pe_1.fq", "pe_2.fq"], "oracle_pe_dense", ["--outSAMtype", "BAM", "Unsorted"]
-    elif case == "chimbam":
-        reads, ref = ["pechim_1.fq", "pechim_2.fq"], "star_chimbam_pe"
-        opts = ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within", "--quantMode",
-                "GeneCounts", "--chimOutType", "WithinBAM", "HardClip", "Junctions", "--outSAMattributes", "NH", "HI",
-                "AS", "nM", "ch", *ARRIBA.split()]
-    else:
-        reads, ref = ["pechim_1.fq", "pechim_2.fq"], "star_peov_pechim"
-        opts = ["--outSAMtype", "BAM", "Unsorted", "--peOverlapNbasesMin", "12", "--peOverlapMMp", "0.1",
-                "--outSAMunmapped", "Within", "--outSAMattributes", "All"]
+    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 512 << 20)
+    chunks = [0]
+    real = align.stitch
+
+    def stitch(*a, **k):
+        chunks[0] += k.get("read_range") is not None
+        return real(*a, **k)
+
+    monkeypatch.setattr(align, "stitch", stitch)
+    pe, pechim = ["pe_1.fq", "pe_2.fq"], ["pechim_1.fq", "pechim_2.fq"]
+    reads, ref, opts = {
+        "pe": (pe, "oracle_pe_dense", ["--outSAMtype", "BAM", "Unsorted"]),
+        "se": (["reads_se.fq"], "oracle_se_dense", ["--outSAMtype", "BAM", "Unsorted"]),
+        "chimbam": (pechim, "star_chimbam_pe",
+                    ["--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate", "--outSAMunmapped", "Within",
+                     "--quantMode", "GeneCounts", "--chimOutType", "WithinBAM", "HardClip", "Junctions",
+                     "--outSAMattributes", "NH", "HI", "AS", "nM", "ch", *ARRIBA.split()]),
+        "chimmult": (pechim, "star_chimmult_pe",
+                     ["--outSAMtype", "BAM", "Unsorted", *FUSION.split(), "--outSAMattrRGline", "ID:GRPundef"]),
+        "peov": (pechim, "star_peov_pechim",
+                 ["--outSAMtype", "BAM", "Unsorted", "--peOverlapNbasesMin", "12", "--peOverlapMMp", "0.1",
+                  "--outSAMunmapped", "Within", "--outSAMattributes", "All"]),
+        "wasp": (pe, "star_wasp_pe",
+                 ["--outSAMtype", "BAM", "Unsorted", "--varVCFfile", str(DATA / "chr19_pe.vcf"), "--waspOutputMode",
+                  "SAMtag", "--outSAMattributes", "NH", "HI", "AS", "nM", "NM", "vA", "vG", "vW",
+                  "--outSAMunmapped", "Within"]),
+    }[case]
     gdir, rd = need("star_chr19_dense", ref)
     main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
           f"{tmp_path}/", "--groupBases", "3000000", *opts])
+    assert chunks[0] >= 2
+
+    def body(p):
+        return [x for x in p.read_text().splitlines() if not x.startswith("# 2.7.2a")]
+
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
-        if (rd / f).exists() and (tmp_path / f).exists():
-            assert records(tmp_path / f) == records(rd / f), f
-    for f in ["SJ.out.tab", "Chimeric.out.junction"]:
         if (rd / f).exists():
-            assert (tmp_path / f).read_text() == (rd / f).read_text(), f
+            assert records(tmp_path / f) == records(rd / f), f
+    for f in ["SJ.out.tab", "Chimeric.out.junction", "ReadsPerGene.out.tab"]:
+        if (rd / f).exists():
+            assert body(tmp_path / f) == body(rd / f), f
+
+
+def test_stitch_budget():
+    """The stitching budget: a quarter of what the pool's limit leaves (and of the GPU's free memory without a
+    limit), the caller's own buffer counted in, and nothing when nothing is left (no floor)."""
+    import cupy as cp
+
+    from custar import align
+
+    pool = cp.get_default_memory_pool()
+    pool.free_all_blocks()
+    free = cp.cuda.runtime.memGetInfo()[0]
+    assert 0 < align._stitch_budget(release=True) <= free * align.STITCH_FREE_SHARE
+    held = cp.empty(64 << 20, cp.uint8)
+    try:
+        pool.free_all_blocks()
+        pool.set_limit(size=pool.total_bytes() + (100 << 20))
+        assert align._stitch_budget(release=True) == 25 << 20
+        assert align._stitch_budget(release=True, own=held.nbytes) == (100 + 64) * (1 << 20) // 4
+        pool.free_all_blocks()
+        pool.set_limit(size=pool.total_bytes())
+        assert align._stitch_budget(release=True) == 0
+    finally:
+        pool.set_limit(size=0)
+        del held
 
 
 def test_bgzf_blocks_on_the_host():
