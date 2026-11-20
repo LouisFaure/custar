@@ -495,11 +495,11 @@ extern "C" __global__ void chim_mult_ntr(int n, const ReadRes* res, const u32* n
     mnc[t] = maxNonChim;
 }
 
-extern "C" __global__ void chim_mult_flat(int n, const u64* tr_off, const u32* nWin, const u64* waoff,
+extern "C" __global__ void chim_mult_flat(int n, int a0, const u64* tr_off, const u32* nWin, const u64* waoff,
                                           const int* win_job, const WinOut* wouts, const u64* slotptr,
                                           const u64* idxptr, const u32* Lreads, const u32* rlen0, const u32* rlen1,
                                           u64* ftr, u32* fread, u64* fro, u32* fstr, int* fsc, u8* fok) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int t = a0 + blockIdx.x * blockDim.x + threadIdx.x;  // (the reads a0..n-1 of a range)
     if (t >= n || tr_off[t] == tr_off[t + 1]) return;
     u64 readLength[2] = {rlen0[t], rlen1[t]};
     u64 trN, f = tr_off[t];
@@ -603,14 +603,14 @@ __device__ u32 chim_mult_scan(int pass, int best, u64 f0, u64 f1, const u64* ftr
 
 // cand null: count[t] = the chimeric alignments of read t (0: not chimeric); else write the records of the reads
 // cand[0..n) at rec_off
-extern "C" __global__ void chim_mult(int n, const u32* cand, const u64* tr_off, const u64* ftr, const u64* fro,
+extern "C" __global__ void chim_mult(int n, int a0, const u32* cand, const u64* tr_off, const u64* ftr, const u64* fro,
                                      const u32* fstr, const int* fsc, const u64* coff, const u32* cq, const int* mnc,
                                      const u8* R0, const u8* R2, const u64* roff, const u32* Lreads,
                                      const u32* rlen0, const u32* rlen1, int merged, u32* count, const u64* rec_off,
                                      ChimMRec* out) {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
-    u32 t = cand ? cand[k] : (u32)k;
+    u32 t = cand ? cand[k] : (u32)(a0 + k);  // (cand null: the reads a0..a0+n-1)
     u64 readLength[2] = {rlen0[t], rlen1[t]};
     u64 f0 = tr_off[t], f1 = tr_off[t + 1];
     u32 c = 0;

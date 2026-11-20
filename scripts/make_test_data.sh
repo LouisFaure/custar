@@ -12,14 +12,19 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 REFDATA=${REFDATA:-/data1/soldatr/louis/cellranger/refdata-gex-GRCm39-2024-A}
 GEX_R2=${GEX_R2:-/data1/soldatr/louis/cellranger/fastq/CONTROL1_S1_L001_R2_001.fastq.gz}
 GEX_R1=${GEX_R1:-${GEX_R2/_R2_/_R1_}}
-WL=${WL:-/data1/soldatr/louis/cellranger/cellranger-10.0.0/lib/python/cellranger/barcodes/3M-february-2018.txt.gz}
+WL=${WL:-/data1/soldatr/louis/cellranger/cellranger-10.0.0/lib/python/cellranger/barcodes/3M-february-2018_TRU.txt.gz}
 STAR=$ROOT/.ref/STAR/source/STAR
 ORACLE=$ROOT/.ref/STAR-oracle/source/STAR
 STAR_NEW=${STAR_NEW:-$ROOT/.ref/STAR-master/bin/Linux_x86_64_static/STAR}
 CUBAM=${CUBAM:-$ROOT/../cubam/.venv/bin/cubam}
-D=$ROOT/tests/data
+D=${D:-$ROOT/tests/data}  # (another directory, to build a new set beside the one the tests use)
 mkdir -p "$D"
 cd "$D"
+# options of whole-run tests (ENCODE-like; output flags and limits)
+echo '--outFilterMultimapNmax 20 --alignSJoverhangMin 8 --alignSJDBoverhangMin 1 --outFilterMismatchNmax 999 --outFilterMismatchNoverReadLmax 0.04 --alignIntronMin 20 --alignIntronMax 1000000 --alignMatesGapMax 1000000 --outSAMattributes NH HI AS nM NM MD jM jI MC ch --outSAMstrandField intronMotif --outSAMattrRGline ID:grp1 SM:s1 --alignEndsType EndToEnd' > encode_opts.txt
+echo '--outSAMflagOR 1024 --outSAMflagAND 3839 --outSAMtlen 2 --outSAMmode NoQS --outSAMmultNmax 2 --outSAMprimaryFlag AllBestScore --readMapNumber 30000 --quantMode TranscriptomeSAM GeneCounts' > misc_opts.txt
+# the genome, indexes, reads and the oracle (done once: prep.done; delete it to build them again)
+if [ ! -f prep.done ]; then
 awk '/^>/{p=($1==">chr19")} p' "$REFDATA/fasta/genome.fa" > chr19.fa
 zcat -f "$REFDATA"/genes/genes.gtf* | awk '$1=="chr19"' > chr19.gtf
 for v in dense:1 sparse2:2; do
@@ -32,8 +37,16 @@ done
 mkdir -p star_chr19_nogtf  # no genes: two-pass inserts every junction
 "$STAR" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star_chr19_nogtf --genomeFastaFiles chr19.fa \
     --genomeSAindexNbases 11 --outFileNamePrefix star_chr19_nogtf/ > /dev/null
-# single-end: reads of a 10x GEX R2 file (most do not map to chr19: unmapped paths too)
-zcat "$GEX_R2" | head -n 540000 > reads_se.fq
+# single-end: of the first 500000 reads of a 10x GEX R2 file, those STAR maps to chr19 and one in 40 of the others
+# (reads of other chromosomes: the unmapped paths, and many windows each, which make most of the alignment time)
+{ zcat "$GEX_R2" || true; } | head -n 2000000 > reads_all.fq  # (zcat stopped by head: SIGPIPE under pipefail)
+mkdir -p select_se
+"$STAR" --runThreadN "$(nproc)" --genomeDir star_chr19_dense --readFilesIn reads_all.fq --outSAMtype SAM \
+    --outFileNamePrefix select_se/ > /dev/null
+grep -v '^@' select_se/Aligned.out.sam | cut -f1 | sort -u > select_se/mapped.txt
+awk -v M=select_se/mapped.txt 'BEGIN{while((getline l<M)>0) k[l]=1} NR%4==1{split(substr($1,2),a," "); n++;
+    keep=(a[1] in k) || n%40==0} keep' reads_all.fq > reads_se.fq
+rm -r reads_all.fq select_se
 # pairs simulated from the chr19 transcripts
 (cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 40000 "$D/pe")
 # the oracle, one thread (input order), dense index
@@ -50,15 +63,30 @@ mkdir -p star_sparse_se star_sparse_pe
     --outFileNamePrefix star_sparse_pe/ > /dev/null
 # the barcode reads of the same reads (R1) and the whitelist, for STARsolo
 zcat "$WL" > wl_3M.txt
-zcat "$GEX_R1" | head -n 4000000 | awk -v F=reads_se.fq 'BEGIN{while((getline l<F)>0){n++; if(n%4==1){split(l,a," ");
+{ zcat "$GEX_R1" || true; } | head -n 4000000 | awk -v F=reads_se.fq 'BEGIN{while((getline l<F)>0){n++; if(n%4==1){split(l,a," ");
     k[a[1]]=1}}} NR%4==1{split($0,b," "); keep=(b[1] in k)} keep' > reads_bc.fq
 # pairs with 30% fusions (chimeric detection)
 (cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 20000 "$D/pechim" 100 7 0.3)
 # the reads split in two files (comma-separated --readFilesIn)
-head -n 200000 reads_se.fq > se_a.fq; tail -n +200001 reads_se.fq > se_b.fq
+h=$(( $(wc -l < reads_se.fq) / 8 * 4 ))
+head -n $h reads_se.fq > se_a.fq; tail -n +$((h + 1)) reads_se.fq > se_b.fq
 for m in 1 2; do head -n 80000 pe_$m.fq > pe_a_$m.fq; tail -n +80001 pe_$m.fq > pe_b_$m.fq; done
+touch prep.done
+fi
 # STAR on each case of tests/test_outputs.py, one thread (input order) unless the BAM is sorted
-run() { local out=$1; shift; mkdir -p "$out"; "$STAR" "$@" --outFileNamePrefix "$out/" > /dev/null; }
+# (JOBS runs at a time, nproc by default; a run with its Log.final.out is done; "wait" before what reads their output)
+JOBS=${JOBS:-$(nproc)}
+run() {
+    local out=$1; shift
+    [ -f "$out/Log.final.out" ] && return 0
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do wait -n; done
+    rm -rf "$out/_STARtmp"; mkdir -p "$out"
+    "${BIN:-$STAR}" "$@" --outFileNamePrefix "$out/" > /dev/null &
+    PIDS+=($!)
+}
+PIDS=()
+waitall() { local p; for p in "${PIDS[@]}"; do wait "$p"; done; PIDS=(); }  # (a failed run stops the script)
+run_new() { BIN=$STAR_NEW run "$@"; }  # STAR 2.7.11b
 run star_2pass_nogtf_pe --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
 run star_2pass_nogtf_se --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn reads_se.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
 run star_2pass_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
@@ -136,6 +164,7 @@ run star_solo_sj --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads
 # --readFilesPrefix, --outQSconversionAdd
 run star_qs_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesPrefix ./ --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted --outQSconversionAdd -10 --outSAMunmapped Within --outReadsUnmapped Fastx --quantMode TranscriptomeSAM
 # annotations inserted at the mapping step
+waitall
 head -3000 star_2pass_se/_STARpass1/SJ.out.tab | awk '{print $1"\t"$2"\t"$3"\t"$4}' > sj_extra.tab
 run star_gtfmap_se --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn reads_se.fq --outSAMtype BAM Unsorted --sjdbGTFfile chr19.gtf --quantMode GeneCounts TranscriptomeSAM
 run star_gtfmap_pe --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted --sjdbGTFfile chr19.gtf --sjdbOverhang 99 --quantMode GeneCounts TranscriptomeSAM
@@ -145,6 +174,7 @@ run star_gtf2pass_pe --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn p
 run star_solo_nowl --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq --outSAMtype None --soloType Droplet --soloCBwhitelist None --soloUMIlen 12 --soloFeatures Gene SJ GeneFull
 run star_solo_nowl2 --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq --outSAMtype None --soloType Droplet --soloCBwhitelist None --soloUMIlen 12 --soloFeatures GeneFull SJ
 # SAM input: STAR's own records (with their attributes) mapped again
+waitall
 samtools view -h star_unm_Within_pe/Aligned.out.bam > in_pe.sam
 samtools view -h star_unm_Within_se/Aligned.out.bam > in_se.sam
 run star_samin_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn in_se.sam --readFilesType SAM SE --outSAMtype BAM Unsorted --outSAMunmapped Within --outReadsUnmapped Fastx --quantMode TranscriptomeSAM
@@ -152,11 +182,12 @@ run star_samin_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn in_p
 # signal output (signalFromBAM), after mapping and from a BAM file
 run star_wig_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM SortedByCoordinate --outWigType bedGraph
 run star_wig_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM SortedByCoordinate --outWigType wiggle read1_5p --outWigStrand Unstranded --outWigNorm None
+waitall
 mkdir -p star_wigbam
 "$STAR" --runMode inputAlignmentsFromBAM --inputBAMfile star_sorted_pe/Aligned.sortedByCoord.out.bam --outWigType bedGraph read2 --outWigNorm None --outWigReferencesPrefix chr1 --outFileNamePrefix star_wigbam/ > /dev/null
 # variants (--varVCFfile) and WASP: VCFs at positions the reads cover
 (cd "$ROOT" && uv run python tests/make_vcf.py "$D/chr19.fa" "$D/star_unm_Within_pe/Aligned.out.bam" "$D/chr19_pe.vcf" 4000 3)
-(cd "$ROOT" && uv run python tests/make_vcf.py "$D/chr19.fa" "$D/star_unm_Within_se/Aligned.out.bam" "$D/chr19_se.vcf" 4000 5)
+(cd "$ROOT" && uv run python tests/make_vcf.py "$D/chr19.fa" "$D/star_unm_Within_se/Aligned.out.bam" "$D/chr19_se.vcf" 4000 5 30 2)
 (cd "$ROOT" && uv run python tests/make_vcf.py "$D/chr19.fa" "$D/star_chimbam_pe/Aligned.out.bam" "$D/chr19_pechim.vcf" 3000 9)
 run star_wasp_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM Unsorted SortedByCoordinate --varVCFfile chr19_se.vcf --waspOutputMode SAMtag --outSAMattributes NH HI AS nM vA vG --quantMode TranscriptomeSAM
 run star_wasp_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted --varVCFfile chr19_pe.vcf --waspOutputMode SAMtag --outSAMattributes NH HI AS nM NM vA vG vW --outSAMunmapped Within
@@ -170,9 +201,9 @@ done
 mkdir -p star_dedup_m2
 "$STAR" --runMode inputAlignmentsFromBAM --inputBAMfile star_sorted_pe/Aligned.sortedByCoord.out.bam --bamRemoveDuplicatesType UniqueIdentical --bamRemoveDuplicatesMate2basesN 7 --outFileNamePrefix star_dedup_m2/ > /dev/null
 # a genome with consensus variants (genomeGenerate)
-grep -v "^#" chr19_se.vcf | head -1500 > chr19_consensus.tab
+awk '!/^#/ && ++n <= 1500' chr19_se.vcf > chr19_consensus.tab
 mkdir -p star_chr19_cons
-"$STAR" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star_chr19_cons --genomeFastaFiles chr19.fa --genomeSAindexNbases 11 --genomeConsensusFile chr19_consensus.tab --outFileNamePrefix star_chr19_cons/ > /dev/null
+[ -f star_chr19_cons/SA ] || "$STAR" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star_chr19_cons --genomeFastaFiles chr19.fa --genomeSAindexNbases 11 --genomeConsensusFile chr19_consensus.tab --outFileNamePrefix star_chr19_cons/ > /dev/null
 # GTF lift-over with a chain file
 (cd "$ROOT" && uv run python tests/make_chain.py "$D/chr19.chain")
 mkdir -p star_liftover
@@ -201,13 +232,15 @@ run star_addseq_2pass_se --runThreadN 1 --genomeDir star_chr19_dense --readFiles
 # STARsolo's CB / UB tags (STAR 2.7.11b, its own index), and per-cell allele counts: cellsnp-lite's (cubam) on its
 # sorted BAM, at sites with and without the chr prefix, some multi-allelic or indels (skipped)
 mkdir -p star2711b_chr19
-"$STAR_NEW" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star2711b_chr19 --genomeFastaFiles chr19.fa \
+[ -f star2711b_chr19/SA ] || "$STAR_NEW" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star2711b_chr19 --genomeFastaFiles chr19.fa \
     --sjdbGTFfile chr19.gtf --sjdbOverhang 100 --genomeSAindexNbases 11 --outFileNamePrefix star2711b_chr19/ > /dev/null
-CBUB=(--readFilesIn reads_se.fq reads_bc.fq --soloType CB_UMI_Simple --soloCBwhitelist wl_3M.txt --soloUMIlen 12
-      --soloUMIdedup 1MM_All --outSAMtype BAM SortedByCoordinate --outSAMattributes NH HI AS nM CB UB)
-run star2711b_cbub --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}"
-run star2711b_cbub_all --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures Gene SJ GeneFull --outSAMunmapped Within --outFilterType BySJout
-run star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull
+SOLO11=(--readFilesIn reads_se.fq reads_bc.fq --soloType CB_UMI_Simple --soloCBwhitelist wl_3M.txt --soloUMIlen 12
+        --soloUMIdedup 1MM_All --outSAMtype BAM SortedByCoordinate)
+CBUB=("${SOLO11[@]}" --outSAMattributes NH HI AS nM CB UB)
+run_new star2711b_cbub --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}"
+run_new star2711b_cbub_all --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures Gene SJ GeneFull --outSAMunmapped Within --outFilterType BySJout
+run_new star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull
+waitall
 awk -F'\t' -v OFS='\t' '/^#/{print; next} {n++} n%7==0{$1="19"} n%11==0{$5=$5",G"} n%13==0{$5=$5"T"} {print}' \
     chr19_se.vcf > chr19_sites.vcf
 samtools view star2711b_cbub/Aligned.sortedByCoord.out.bam | grep -o 'CB:Z:[ACGT]*' | cut -c6- | sort -u | sort -r \
@@ -218,7 +251,8 @@ printf 'AAAAAAAAAAAAAAAA\nNOTABARCODE\n' >> snp_barcodes.txt
 "$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
     -O star2711b_cbub/cellsnp_maf --UMItag UB --cellTAG CB --minCOUNT 2 --minMAF 0.05 > /dev/null
 # --clipAdapterType CellRanger4 (STAR >= 2.7.9a: 5' TSO by opal, 3' polyA), with STARsolo and alone
-run star2711b_cr4_solo --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outSAMattributes NH HI AS nM NM MD CB UB --outSAMunmapped Within --clipAdapterType CellRanger4
-run star2711b_cr4_q --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype BAM Unsorted --quantMode TranscriptomeSAM GeneCounts
-run star2711b_cr4_sam --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype SAM
+run_new star2711b_cr4_solo --runThreadN 4 --genomeDir star2711b_chr19 "${SOLO11[@]}" --outSAMattributes NH HI AS nM NM MD CB UB --outSAMunmapped Within --clipAdapterType CellRanger4
+run_new star2711b_cr4_q --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype BAM Unsorted --quantMode TranscriptomeSAM GeneCounts
+run_new star2711b_cr4_sam --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype SAM
+waitall
 echo "test data in $D"
