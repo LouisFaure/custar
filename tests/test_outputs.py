@@ -945,11 +945,11 @@ def test_two_pass_from_stdin(tmp_path):
         assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
 
 
-@pytest.mark.parametrize("gib, split", [(3, True), (4, False)])
+@pytest.mark.parametrize("gib, split", [(2, True), (6, False)])
 def test_groups_split_when_out_of_gpu_memory(gib, split, tmp_path):
-    """The CuPy pool capped in a process of its own (the 8 Mb group of pairs takes about 18 GiB in one chunk): in
-    4 GiB the group stitches in chunks; in 3 GiB its packed transcripts do not fit with the rest, and it is aligned
-    in pieces of its reads. The same output either way."""
+    """The CuPy pool capped in a process of its own (the 4 Mb group of pairs stitches in one chunk without a cap): in
+    6 GiB the group stitches in chunks (about 6); in 2 GiB its packed transcripts do not fit with the rest, and it is
+    aligned in pieces of its reads. The same output either way."""
     import subprocess
     import sys
 
