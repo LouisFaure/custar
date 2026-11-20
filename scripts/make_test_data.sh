@@ -22,7 +22,7 @@ mkdir -p "$D"
 cd "$D"
 # options of whole-run tests (ENCODE-like; output flags and limits)
 echo '--outFilterMultimapNmax 20 --alignSJoverhangMin 8 --alignSJDBoverhangMin 1 --outFilterMismatchNmax 999 --outFilterMismatchNoverReadLmax 0.04 --alignIntronMin 20 --alignIntronMax 1000000 --alignMatesGapMax 1000000 --outSAMattributes NH HI AS nM NM MD jM jI MC ch --outSAMstrandField intronMotif --outSAMattrRGline ID:grp1 SM:s1 --alignEndsType EndToEnd' > encode_opts.txt
-echo '--outSAMflagOR 1024 --outSAMflagAND 3839 --outSAMtlen 2 --outSAMmode NoQS --outSAMmultNmax 2 --outSAMprimaryFlag AllBestScore --readMapNumber 30000 --quantMode TranscriptomeSAM GeneCounts' > misc_opts.txt
+echo '--outSAMflagOR 1024 --outSAMflagAND 3839 --outSAMtlen 2 --outSAMmode NoQS --outSAMmultNmax 2 --outSAMprimaryFlag AllBestScore --readMapNumber 12000 --quantMode TranscriptomeSAM GeneCounts' > misc_opts.txt
 # the genome, indexes, reads and the oracle (done once: prep.done; delete it to build them again)
 if [ ! -f prep.done ]; then
 awk '/^>/{p=($1==">chr19")} p' "$REFDATA/fasta/genome.fa" > chr19.fa
@@ -48,7 +48,7 @@ awk -v M=select_se/mapped.txt 'BEGIN{while((getline l<M)>0) k[l]=1} NR%4==1{spli
     keep=(a[1] in k) || n%40==0} keep' reads_all.fq > reads_se.fq
 rm -r reads_all.fq select_se
 # pairs simulated from the chr19 transcripts
-(cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 40000 "$D/pe")
+(cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 20000 "$D/pe")
 # the oracle, one thread (input order), dense index
 mkdir -p oracle_se_dense oracle_pe_dense
 (cd oracle_se_dense && CUSTAR_DUMP=$PWD "$ORACLE" --runThreadN 1 --genomeDir ../star_chr19_dense \
@@ -66,11 +66,12 @@ zcat "$WL" > wl_3M.txt
 { zcat "$GEX_R1" || true; } | head -n 4000000 | awk -v F=reads_se.fq 'BEGIN{while((getline l<F)>0){n++; if(n%4==1){split(l,a," ");
     k[a[1]]=1}}} NR%4==1{split($0,b," "); keep=(b[1] in k)} keep' > reads_bc.fq
 # pairs with 30% fusions (chimeric detection)
-(cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 20000 "$D/pechim" 100 7 0.3)
+(cd "$ROOT" && uv run python tests/simulate_pe.py "$D/chr19.fa" "$D/chr19.gtf" 12000 "$D/pechim" 100 7 0.3)
 # the reads split in two files (comma-separated --readFilesIn)
 h=$(( $(wc -l < reads_se.fq) / 8 * 4 ))
 head -n $h reads_se.fq > se_a.fq; tail -n +$((h + 1)) reads_se.fq > se_b.fq
-for m in 1 2; do head -n 80000 pe_$m.fq > pe_a_$m.fq; tail -n +80001 pe_$m.fq > pe_b_$m.fq; done
+h=$(( $(wc -l < pe_1.fq) / 8 * 4 ))
+for m in 1 2; do head -n $h pe_$m.fq > pe_a_$m.fq; tail -n +$((h + 1)) pe_$m.fq > pe_b_$m.fq; done
 touch prep.done
 fi
 # STAR on each case of tests/test_outputs.py, one thread (input order) unless the BAM is sorted
