@@ -21,6 +21,15 @@ custar options:
   --genomePacked        keep the genome as 2 bits per base on the GPU (4x less memory for it; the same results)
   --verbose             print the time of each step
 
+custar extensions of STARsolo (--soloType Droplet with a whitelist):
+  --outSAMattributes ... CB UB
+                        the cell barcode and corrected UMI in the sorted BAM, as STAR >= 2.7.3a
+  --soloSNPsites VCF    per-cell allele counts at these sites, as cellsnp-lite (mode 1a, --UMItag UB) on the
+                        sorted BAM, without the BAM: Solo.out/SNP/ (cellSNP.base.vcf, samples, AD/DP/OTH)
+  --soloSNPbarcodes F   the cells, one barcode per line (default: every barcode with a read at a site)
+  --soloSNPminCOUNT N   --soloSNPminMAF F  --soloSNPminMAPQ N  --soloSNPminLEN N
+                        cellsnp-lite's --minCOUNT (20), --minMAF (0), --minMAPQ (20), --minLEN (30)
+
 STAR's options, by the sections of STAR's parametersDefault
 ({ignored_note}):
 

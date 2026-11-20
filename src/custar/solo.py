@@ -86,6 +86,10 @@ class Solo:
         self.rec = {f: {"exact": [], "one": [], "multi": []} for f in self.features}
         if "GeneFull" in self.features:
             self._gene_full(Path(gdir), len(gene_ids))
+        # the feature whose UMI correction gives the UB tag (STAR >= 2.7.3a: Gene, else the first feature)
+        self.ub_feature = "Gene" if "Gene" in self.features else self.features[0]
+        self.ub_table = None  # set by write(): rows (cb index, gene, umi, corrected umi), sorted
+        self.exact_cnt = None
 
     def _gene_full(self, gdir: Path, n_ge: int) -> None:
         """Transcriptome's geneFull: the extent of each gene from exonGeTrInfo.tab, sorted by (start, end)."""
@@ -105,8 +109,12 @@ class Solo:
         emax = np.maximum.accumulate(e)
         self.gf = tuple(cp.asarray(x) for x in (s, e, emax, order.astype(np.uint32), st))
 
-    def add(self, al, batch_bc, nTr_of, allow: int) -> None:
-        """One batch: batch_bc holds the barcode reads (one per read of al)."""
+    def add(self, al, batch_bc, nTr_of, allow: int) -> dict:
+        """One batch: batch_bc holds the barcode reads (one per read of al). Returns the barcode of each read STARsolo
+        saw (``rows``, the rows of al): ``match`` (-1 none, 0 exact, 1 one 1MM match, more: several), ``cb`` (the
+        whitelist index for 0 and 1), ``umi``, ``gene`` (the read's gene in the UB feature when it counts there, else
+        -1), and for the reads with several matches (``mm``, their positions in rows) the candidates ``mcb`` and
+        their base qualities ``mq``."""
         import cupy as cp
 
         n = len(al.reads)
@@ -150,6 +158,7 @@ class Solo:
             mcb_h = mcb.reshape(m, k3)[cp.asarray(mm_rows)].get()
             mq_h = mq.reshape(m, k3)[cp.asarray(mm_rows)].get()
 
+        ub_gene = np.full(m, -1, dtype=np.int64)
         for f in self.features:
             st = self.feat[f]
             rec = self.rec[f]
@@ -172,6 +181,8 @@ class Solo:
                 ok = mapped & (fng == 1)
                 idx = np.flatnonzero(ok)
                 f1 = fgene[idx].astype(np.int64)
+                if f == self.ub_feature:
+                    ub_gene[idx] = f1
                 f2 = np.zeros(idx.size, dtype=np.int64)
                 rd = idx
             else:  # SJ
@@ -205,10 +216,13 @@ class Solo:
                 pos = np.searchsorted(mm_rows, rd[mr])
                 rec["multi"].append((f1[mr], f2[mr], umi[rd[mr]].astype(np.int64), mcb_h[pos], mq_h[pos],
                                      match[rd[mr]].astype(np.int64)))
+        return {"rows": rows, "match": match, "cb": cb, "umi": umi, "gene": ub_gene, "mm": mm_rows, "mcb": mcb_h,
+                "mq": mq_h}
 
     def write(self, out_prefix: str, sj=None) -> None:
         """sj: the junctions of SJ.out.tab (start, gap), for --soloFeatures SJ."""
         exact_cnt = self.exact.get()[: self.wl.size].astype(np.int64)
+        self.exact_cnt = exact_cnt
         d = Path(f"{out_prefix}{self.out[0]}")
         d.mkdir(parents=True, exist_ok=True)
         wls = {}
@@ -272,14 +286,17 @@ class Solo:
             fe = resolve(f1, f2)
             k = fe >= 0  # (records of an unknown junction are skipped)
             fe, u, cbs, qs, nm = fe[k], u[k], cbs[k], qs[k].astype(np.int64), nm[k]
-            best, accept = _resolve_multi(cbs, qs, nm, exact_cnt)
+            best, accept = resolve_multi(cbs, qs, nm, exact_cnt)
             feat[4] += int((~accept).sum())  # nTooMany
             recs.append(np.stack([best[accept], fe[accept], u[accept]], axis=1))
         allr = np.concatenate(recs)
         feat[7] += len(allr)  # nMatch
         order = np.lexsort((allr[:, 2], allr[:, 1], allr[:, 0]))
         allr = allr[order]
-        entries = _collapse(allr, self.umiL)  # (cb, feature, n0, n1, n2)
+        if f == self.ub_feature and f != "SJ" and self.wl_yes:
+            entries, self.ub_table = _collapse(allr, self.umiL, correct=True)
+        else:
+            entries = _collapse(allr, self.umiL)  # (cb, feature, n0, n1, n2)
         feat[9] += int(entries[:, 3].sum()) if entries.size else 0
         feat[8] += int(np.unique(entries[:, 0]).size) if entries.size else 0
         with open(f"{out_prefix}{self.out[0]}{f}.stats", "w") as fh:
@@ -302,7 +319,7 @@ class Solo:
 _POW10 = np.array([math.pow(10.0, -q / 10.0) for q in range(34)])  # std::pow(10.0, -qin/10.0), qin 0..33
 
 
-def _resolve_multi(cbs, qs, nm, exact_cnt):
+def resolve_multi(cbs, qs, nm, exact_cnt):
     """SoloReadFeature::inputRecords for the barcodes with several 1MM matches, all records at once: each
     candidate's weight cbReadCountExact * 10^(-q/10) as a float, summed in order; the best one is kept when it holds
     cbMinP (0.975) of the total."""
@@ -359,14 +376,18 @@ def _write_barcodes(path, wl: np.ndarray, L: int) -> None:
     Path(path).write_bytes(lines.tobytes())
 
 
-def _collapse(r: np.ndarray, umiL: int) -> np.ndarray:
+def _collapse(r: np.ndarray, umiL: int, correct: bool = False):
     """SoloFeature::collapseUMI over records sorted by (cb, gene, umi): per (cb, gene), the distinct UMIs (n0), the
     UMIs merged within 1 mismatch with the graph of colors (1MM_All, n1) and the directional count (n2), one thread
-    per group on the GPU (kernels/solo.cu)."""
+    per group on the GPU (kernels/solo.cu).
+
+    With ``correct``, also the table of the UB tag (STAR >= 2.7.3a): per distinct (cb, gene, umi), sorted, the UMI of
+    its 1MM_All component with the most reads, as rows (cb, gene, umi, corrected umi)."""
     import cupy as cp
 
     if not len(r):
-        return np.zeros((0, 5), np.int64)
+        e = np.zeros((0, 5), np.int64)
+        return (e, np.zeros((0, 4), np.int64)) if correct else e
     key_new = np.ones(len(r), dtype=bool)
     key_new[1:] = (r[1:, 0] != r[:-1, 0]) | (r[1:, 1] != r[:-1, 1])
     gstart = np.flatnonzero(key_new)
@@ -386,13 +407,21 @@ def _collapse(r: np.ndarray, umiL: int) -> np.ndarray:
     n1 = cp.empty(len(gstart), dtype=cp.uint32)
     n2 = cp.empty(len(gstart), dtype=cp.uint32)
     ng = len(gstart)
+    nu = len(us)
+    corr = (cp.empty(nu, dtype=cp.uint32), cp.empty(nu, dtype=cp.uint32), cp.empty(nu, dtype=cp.uint32),
+            cp.empty(nu, dtype=cp.uint32)) if correct else (0, 0, 0, 0)
     K.kernel("solo_collapse")(((ng + 127) // 128,), (128,),
                               (np.uint64(ng), cp.asarray(ustart.astype(np.uint64)), cp.asarray(n0.astype(np.uint32)),
-                               d_arr, d_uf, np.uint32(umiL), n1, n2))
+                               d_arr, d_uf, np.uint32(umiL), n1, n2, *corr))
     out = np.zeros((ng, 5), dtype=np.int64)
     out[:, 0] = r[gstart, 0]
     out[:, 1] = r[gstart, 1]
     out[:, 2] = n0
     out[:, 3] = n1.get()
     out[:, 4] = n2.get()
-    return out
+    if not correct:
+        return out
+    # per distinct (cb, feature, umi): the corrected UMI, rows in the order of r's distinct UMIs
+    u, c = corr[0].get(), corr[1].get()
+    order = np.lexsort((u, group_of_u))
+    return out, np.stack([r[us, 0], r[us, 1], u[order].astype(np.int64), c[order].astype(np.int64)], axis=1)

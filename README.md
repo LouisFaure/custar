@@ -76,7 +76,11 @@ STAR options custar follows (`custar --help` lists them):
 - `--alignEndsType` (Local, EndToEnd, Extend5pOfRead1, Extend5pOfReads12, Extend3pOfRead1),
   `--outFilterIntronMotifs`, `--outFilterIntronStrands`, `--alignInsertionFlush`, `--alignSoftClipAtReferenceEnds`.
 
-Not supported: the options of STAR versions after 2.7.2a.
+Not supported: the options of STAR versions after 2.7.2a, except the `CB` and `UB` tags of STARsolo
+(`--outSAMattributes CB UB`, as STAR 2.7.11b writes them).
+
+custar's own addition: per-cell allele counts at known sites while aligning (`--soloSNPsites`), the files of
+cellsnp-lite on the sorted BAM, without writing it (see [docs/alleles.md](docs/alleles.md)).
 
 On several threads STAR writes `Aligned.out.bam` in another order, and draws the primary transcriptome alignments
 per thread; the sorted BAM and the other files do not depend on the threads.

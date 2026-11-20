@@ -148,6 +148,13 @@ class StarOptions:
     soloUMIdedup: tuple = ("1MM_All",)
     soloOutFileNames: tuple = ("Solo.out/", "genes.tsv", "barcodes.tsv", "matrix.mtx", "matrixSJ.mtx",
                                "matrixGeneFull.mtx")
+    # custar: per-cell allele counts at known sites, as cellsnp-lite on the sorted BAM (alleles.py)
+    soloSNPsites: str = "-"
+    soloSNPbarcodes: str = "-"
+    soloSNPminCOUNT: int = 20
+    soloSNPminMAF: float = 0.0
+    soloSNPminMAPQ: int = 20
+    soloSNPminLEN: int = 30
     outSAMattrRGline: tuple = ("-",)
     alignEndsType: str = "Local"
     outFilterIntronMotifs: str = "None"
@@ -163,6 +170,14 @@ class StarOptions:
 
 ATTR_CODES = {"NH": 1, "HI": 2, "AS": 3, "nM": 4, "NM": 5, "MD": 6, "jM": 7, "jI": 8, "XS": 9, "MC": 10, "ch": 11,
               "RG": 12, "vA": 13, "vG": 14, "vW": 15}
+SOLO_TAGS = ("CB", "UB")  # STAR >= 2.7.3a: STARsolo's barcode and corrected UMI, in the sorted BAM
+
+
+def solo_tags(opt: StarOptions) -> bool:
+    """--outSAMattributes asks for CB / UB (both are written, as STAR does)."""
+    return bool(set(opt.outSAMattributes) & set(SOLO_TAGS))
+
+
 END_TYPES = {  # alignEndsType.ext[imate][end], as bits imate*2+end
     "Local": 0, "EndToEnd": 0b1111, "Extend5pOfRead1": 0b0001, "Extend5pOfReads12": 0b0101, "Extend3pOfRead1": 0b0010,
 }
@@ -246,6 +261,8 @@ def derived(opt: StarOptions) -> dict:
         raise ValueError("--outSAMstrandField: None or intronMotif")
     codes = []
     for x in names:
+        if x in SOLO_TAGS:  # appended to the sorted BAM's records at the end (alleles.py)
+            continue
         if x not in ATTR_CODES:
             raise ValueError(f"--outSAMattributes: {x} is not supported")
         codes.append(ATTR_CODES[x])

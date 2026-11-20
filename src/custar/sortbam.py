@@ -67,9 +67,12 @@ class SortedRecords:
             s1 = int(dh[z - 1] + lh[z - 1])
             self.bins[i].append((host[s0:s1].copy(), k1h[a:z], k2h[a:z], k3h[a:z], lh[a:z]))
 
-    def write(self, w) -> None:
+    def write(self, w, cbub=None) -> None:
         """Sort each bin on the GPU and write its records with the BamWriter w. With no record that has a
-        coordinate, STAR writes the header only ("nothing to sort"), without the unmapped records."""
+        coordinate, STAR writes the header only ("nothing to sort"), without the unmapped records.
+
+        cbub: (iread sorted, cb, ub, wl, cbL, umiL) to append the CB and UB tags to each record (STAR >= 2.7.3a's
+        SoloFeature::addBAMtags): the read's whitelist index (-1: "-") and UMI (-1: "-")."""
         import cupy as cp
 
         from .fastq import _kernel
@@ -95,5 +98,36 @@ class SortedRecords:
             n = int(order.size)
             _kernel("gather_spans")(((n * 32 + 255) // 256,), (256,),
                                     (data, out, off[order], doff, lo.astype(cp.int32), np.int64(n), 0))
+            if cbub is not None:
+                out = _add_cbub(out, doff, lo, k1[order], k2[order], *cbub)
             w.write(out)
             del data, out
+
+
+def _add_cbub(data, off, lens, k1, k2, t_iread, t_cb, t_ub, wl, cbL: int, umiL: int):
+    """The records with "CB:Z:<barcode>" and "UB:Z:<umi>" appended ("-" for none)."""
+    import cupy as cp
+
+    from . import _kernels as K
+
+    n = int(lens.size)
+    iread = cp.where(k1 == cp.uint64(0xFFFFFFFFFFFFFFFF), k2, k2 >> cp.uint64(32))
+    ti = cp.asarray(t_iread)
+    if ti.size:
+        j = cp.minimum(cp.searchsorted(ti, iread), ti.size - 1)
+        found = ti[j] == iread
+        cbi = cp.where(found, cp.asarray(t_cb)[j], -1)
+        ub = cp.where(found, cp.asarray(t_ub)[j], -1)
+    else:
+        cbi = ub = cp.full(n, -1, dtype=cp.int64)
+    d_wl = cp.asarray(wl.astype(np.int64) if wl.size else np.zeros(1, np.int64))
+    cb = cp.where(cbi >= 0, d_wl[cp.maximum(cbi, 0)], -1)
+    extra = cp.where(cb >= 0, cbL, 1) + cp.where(ub >= 0, umiL, 1) + 8
+    nl = lens + extra
+    noff = cp.cumsum(nl) - nl
+    out = cp.empty(int(nl.sum()), dtype=cp.uint8)
+    K.kernel("bam_add_cbub")(((n + 255) // 256,), (256,),
+                             (np.int64(n), data, off.astype(cp.int64), lens.astype(cp.int32), out,
+                              noff.astype(cp.int64), cb.astype(cp.int64), ub.astype(cp.int64), np.int32(cbL),
+                              np.int32(umiL)))
+    return out

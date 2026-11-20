@@ -286,14 +286,22 @@ __device__ void sift(u32* a, u64 i, u64 n) {  // heapsort of (key, x, y) triples
     }
 }
 
+// With corrU (STAR >= 2.7.3a's umiArrayCorrect_Graph, for the UB tag): per distinct UMI of the group, the UMI
+// (corrU) and the UMI of its connected component with the most reads (corrC; ties: the first in the order of the
+// halves-swapped UMIs), itself when it has no 1MM neighbour; bestC / bestU are scratch, one slot per UMI.
 extern "C" __global__ void solo_collapse(u64 ngroups, const u64* gstart, const u32* n0s, u32* arrAll, u32* ufAll,
-                                         u32 umiL, u32* n1out, u32* n2out) {
+                                         u32 umiL, u32* n1out, u32* n2out, u32* corrU, u32* corrC, u32* bestC,
+                                         u32* bestU) {
     u64 gi = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (gi >= ngroups) return;
     u32 n0 = n0s[gi];
     if (n0 < 2) {
         n1out[gi] = n0;
         n2out[gi] = n0;
+        if (corrU && n0 == 1) {
+            corrU[gstart[gi]] = arrAll[3 * gstart[gi]];
+            corrC[gstart[gi]] = arrAll[3 * gstart[gi]];
+        }
         return;
     }
     u32* a = arrAll + 3 * gstart[gi];
@@ -323,6 +331,31 @@ extern "C" __global__ void solo_collapse(u64 ngroups, const u64* gstart, const u
     }
     n1out[gi] = nU1 + comps;
     n2out[gi] = nU2;
+    if (!corrU) return;
+    u32* bc = bestC + gstart[gi];
+    u32* bu = bestU + gstart[gi];
+    for (u32 c = 0; c < nC; c++) bc[c] = 0;
+    for (u32 iu = 0; iu < 3 * n0; iu += 3) {
+        if (a[iu + 2] == 0xFFFFFFFFu) continue;
+        u32 r = a[iu + 2];
+        while (uf[r] != r) r = uf[r];
+        u32 cnt = a[iu + 1] & 0x7FFFFFFFu;
+        if (bc[r] < cnt) {
+            bc[r] = cnt;
+            bu[r] = ((a[iu] & maskLow) << umiL) | (a[iu] >> umiL);  // the halves back
+        }
+    }
+    for (u32 iu = 0; iu < 3 * n0; iu += 3) {
+        u32 u = ((a[iu] & maskLow) << umiL) | (a[iu] >> umiL);
+        u32 c = u;
+        if (a[iu + 2] != 0xFFFFFFFFu) {
+            u32 r = a[iu + 2];
+            while (uf[r] != r) r = uf[r];
+            c = bu[r];
+        }
+        corrU[gstart[gi] + iu / 3] = u;
+        corrC[gstart[gi] + iu / 3] = c;
+    }
 }
 
 // Transcriptome::geneFullAlignOverlap: the genes whose full extent (introns too) overlaps a block of one of the
@@ -401,4 +434,82 @@ extern "C" __global__ void solo_sj(int n, const ReadRes* res, const u64* slotptr
     }
     nsj[t] = c;
     annot[t] = an ? 1 : 0;
+}
+
+// --soloSNPsites (custar): the sites (sorted genome coordinates) covered by the aligned bases of each read that
+// cellsnp-lite would count in the sorted BAM: unique (MAPQ outSAMmapqUnique >= minMapq), its flag (with
+// --outSAMflagOR/AND) without unmapped, secondary, QC fail, nor paired without proper pair, at least minLen aligned
+// bases. With hoff null: the number of sites per read in nhit, and the read's coordinate sort key (refID << 32 |
+// pos) in k1; else the site index and the read's base there (0-3, 4 for any other) from hoff[t].
+extern "C" __global__ void snp_hits(int n, const ReadRes* res, const u64* slotptr, const u8* R0, const u8* R2,
+                                    const u64* roff, const u8* keep, const u64* sites, u32 nsites, u32 minMapq,
+                                    u32 minLen, u32* nhit, u64* k1, const u64* hoff, u32* hsite, u8* hbase) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    const ReadRes& r = res[t];
+    u32 c = 0;
+    if (keep[t] && r.unmapType == -1 && r.nTr == 1 && par.outSAMmapqUnique >= minMapq && nsites > 0) {
+        const Tr& a = ((const Tr*)slotptr[r.mult[0].job])[r.mult[0].slot];
+        u32 flag = (u32)(((a.Str ? 16u : 0u) | (u32)par.outSAMflagOR) & (u32)par.outSAMflagAND);
+        u64 len = 0;
+        for (u32 ie = 0; ie < a.nExons; ie++) len += a.exL[ie];
+        bool ok = (flag & (4u | 256u | 512u)) == 0 && !((flag & 1u) && !(flag & 2u)) && len >= minLen;
+        if (ok) {
+            const u8* R = (a.roStr == 0 ? R0 : R2) + roff[t];
+            u64 o = hoff ? hoff[t] : 0;
+            for (u32 ie = 0; ie < a.nExons; ie++) {
+                u64 g0 = a.exG[ie], g1 = a.exG[ie] + a.exL[ie];
+                u32 lo = 0, hi = nsites;  // the first site >= g0
+                while (lo < hi) {
+                    u32 m = (lo + hi) / 2;
+                    if (sites[m] < g0) lo = m + 1;
+                    else hi = m;
+                }
+                for (u32 i = lo; i < nsites && sites[i] < g1; i++) {
+                    if (hoff) {
+                        u8 b = R[a.exR[ie] + (sites[i] - g0)];
+                        hsite[o + c] = i;
+                        hbase[o + c] = b > 3 ? 4 : b;
+                    }
+                    c++;
+                }
+            }
+            if (!hoff) k1[t] = ((u64)a.Chr << 32) | (u32)(a.exG[0] - gen.chrStart[a.Chr]);
+        }
+    }
+    if (!hoff) nhit[t] = c;
+}
+
+// The sorted BAM's records with the CB and UB tags appended (STAR >= 2.7.3a, SoloFeature::addBAMtags): per record,
+// the barcode (cb, cbL bases, -1: "-") and UMI (umi, umiL bases, -1: "-"); block_size updated.
+extern "C" __global__ void bam_add_cbub(long long n, const u8* in, const long long* ioff, const int* ilen, u8* out,
+                                        const long long* ooff, const long long* cb, const long long* umi, int cbL,
+                                        int umiL) {
+    long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    const u8* s = in + ioff[t];
+    u8* d = out + ooff[t];
+    int L = ilen[t];
+    for (int i = 0; i < L; i++) d[i] = s[i];
+    int p = L;
+    const char* nt = "ACGT";
+    for (int k = 0; k < 2; k++) {
+        long long v = k == 0 ? cb[t] : umi[t];
+        int len = k == 0 ? cbL : umiL;
+        d[p++] = k == 0 ? 'C' : 'U';
+        d[p++] = 'B';
+        d[p++] = 'Z';
+        if (v < 0) {
+            d[p++] = '-';
+        } else {
+            for (int i = 0; i < len; i++) d[p + i] = nt[(v >> (2 * (len - 1 - i))) & 3];
+            p += len;
+        }
+        d[p++] = 0;
+    }
+    u32 bs = (u32)(p - 4);
+    d[0] = bs & 255;
+    d[1] = (bs >> 8) & 255;
+    d[2] = (bs >> 16) & 255;
+    d[3] = (bs >> 24) & 255;
 }
