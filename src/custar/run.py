@@ -114,6 +114,25 @@ def align_reads(
         t_solo_init = time.perf_counter() - t
         if r2 is None:
             raise ValueError("STARsolo: --readFilesIn cDNA_read barcode_read")
+    from .options import solo_tags
+
+    want_tags = solo_tags(opt)
+    snp = rbc = None
+    if want_tags or opt.soloSNPsites != "-":
+        from .alleles import CellSNP, ReadBarcodes
+
+        what = "--outSAMattributes CB UB" if want_tags else "--soloSNPsites"
+        if solo is None or not solo.wl_yes:
+            raise ValueError(f"{what}: needs STARsolo (--soloType Droplet) with a --soloCBwhitelist")
+        if opt.soloUMIdedup[0] != "1MM_All":
+            raise ValueError(f"{what}: the UB tag follows --soloUMIdedup 1MM_All (the first one given)")
+        if want_tags and not sorted_coord:
+            raise ValueError("--outSAMattributes CB UB: only in the sorted BAM (--outSAMtype BAM SortedByCoordinate)")
+        if opt.soloSNPsites != "-":
+            if opt.soloSNPminMAPQ <= 3:
+                raise ValueError("--soloSNPminMAPQ: more than 3 (unique reads; multimappers are not supported)")
+            snp = CellSNP(opt, g.chr_names, g.chr_start)
+        rbc = ReadBarcodes()
     paired = two and solo is None
     tm = {"wait_reads": 0.0, "align": 0.0, "records": 0.0, "write": 0.0, "stats": 0.0}
     rgs = rg_lines(opt)
@@ -200,7 +219,12 @@ def align_reads(
             from .align import struct_sizes
 
             nTr = al.res.view(cp.uint32).reshape(len(al.reads), struct_sizes()["ReadRes"] // 4)[:, 1]
-            solo.add(al, bc, nTr, ts.allow if ts is not None else 3)
+            info = solo.add(al, bc, nTr, ts.allow if ts is not None else 3)
+            if rbc is not None:
+                ids = (batch.read_ids.astype(cp.int64) if batch.read_ids is not None else
+                       batch.first_id + cp.arange(len(al.reads), dtype=cp.int64))
+                has = snp.add(al, info, ids) if snp is not None else None
+                rbc.add(info, ids, keep=None if want_tags else has)
         tm["stats"] += time.perf_counter() - t
         n_reads += len(al.reads)
 
@@ -308,30 +332,42 @@ def align_reads(
         if cj is not None and 1 in opt.chimOutJunctionFormat:  # Stats::writeLines
             cj.write(f"# 2.7.2a   {command_line}\n# Nreads {stats['readN']}\tNreadsUnique {stats['mappedReadsU']}\t"
                      f"NreadsMulti {stats['mappedReadsM']}\n".encode())
+    sj = collapse(np.concatenate(sjs)) if sjs else np.zeros(0, dtype=_sj_dtype())
+    # in the second stage of BySJout, STAR writes the junctions without the filters on the distance to others
+    sj_out = filter_sj(sj, opt, distance=not by_sj)  # also P.sjAll, the junctions of STARsolo's SJ feature
+    cbub = None
+    if solo is not None:  # (before the sorted BAM: its CB / UB tags come from STARsolo's counts)
+        t = time.perf_counter()
+        solo.write(str(out_prefix), sj_out)
+        tm["solo_write"] = time.perf_counter() - t
+        if rbc is not None:
+            t = time.perf_counter()
+            tags = rbc.resolve(solo)
+            if snp is not None:
+                summary_snp = snp.write(f"{out_prefix}{solo.out[0]}SNP", tags, solo)
+                if verbose:
+                    print({"soloSNP": summary_snp}, file=sys.stderr)
+            if want_tags:
+                cbub = (*tags, solo.wl, solo.cbL, solo.umiL)
+            del tags
+            tm["solo_snp"] = time.perf_counter() - t
     if srt is not None:
         t = time.perf_counter()
         del g  # room for the sort on the GPU
         cp.get_default_memory_pool().free_all_blocks()
         with BamWriter(Path(dest("Aligned.sortedByCoord.out.bam")), level=level) as ws:
             ws.write(bam_header(gh, sam_header(gh, command_line, sorted_coord=True, rg=rgs, opt=opt)))
-            srt.write(ws)
+            srt.write(ws, cbub=cbub)
         tm["sort"] = time.perf_counter() - t
     if opt.outWigType[0] != "None":  # signalFromBAM on the sorted BAM
         from .signal import signal_from_bam
 
         signal_from_bam(f"{out_prefix}Aligned.sortedByCoord.out.bam", str(out_prefix), opt)
-    sj = collapse(np.concatenate(sjs)) if sjs else np.zeros(0, dtype=_sj_dtype())
-    # in the second stage of BySJout, STAR writes the junctions without the filters on the distance to others
-    sj_out = filter_sj(sj, opt, distance=not by_sj)  # also P.sjAll, the junctions of STARsolo's SJ feature
     write_sj(f"{out_prefix}SJ.out.tab", sj_out, gh)
     with open(f"{out_prefix}Log.final.out", "w") as f:
         f.write(stats.report())
     if gc is not None:
         gc.write(f"{out_prefix}ReadsPerGene.out.tab", int(stats.acc[22]))
-    if solo is not None:
-        t = time.perf_counter()
-        solo.write(str(out_prefix), sj_out)
-        tm["solo_write"] = time.perf_counter() - t
     summary = {"reads": n_reads, "load_s": t_load, "total_s": time.perf_counter() - t0, **tm}
     if solo is not None:
         summary["solo_init"] = t_solo_init

@@ -4,6 +4,8 @@
 #   REFDATA: a Cell Ranger GRCm39 reference (fasta/genome.fa, genes/genes.gtf.gz)
 #   GEX_R2:  a 10x GEX R2 FASTQ (mouse); the first reads go to the test set
 #   GEX_R1:  its R1 (barcodes); WL: the 10x 3M-february-2018 whitelist (gzipped)
+#   STAR_NEW: STAR 2.7.11b (the CB / UB tags of STARsolo, which 2.7.2a does not write)
+#   CUBAM:    a cubam with cuDF (cellsnp-lite's counts on the GPU), for the --soloSNPsites references
 # Needs scripts/build_star.sh and tests/oracle/build.sh first.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,6 +15,8 @@ GEX_R1=${GEX_R1:-${GEX_R2/_R2_/_R1_}}
 WL=${WL:-/data1/soldatr/louis/cellranger/cellranger-10.0.0/lib/python/cellranger/barcodes/3M-february-2018.txt.gz}
 STAR=$ROOT/.ref/STAR/source/STAR
 ORACLE=$ROOT/.ref/STAR-oracle/source/STAR
+STAR_NEW=${STAR_NEW:-$ROOT/.ref/STAR-master/bin/Linux_x86_64_static/STAR}
+CUBAM=${CUBAM:-$ROOT/../cubam/.venv/bin/cubam}
 D=$ROOT/tests/data
 mkdir -p "$D"
 cd "$D"
@@ -194,4 +198,23 @@ run star_addseq_nogtf_pe --runThreadN 1 --genomeDir star_chr19_nogtf --readFiles
 run star_addseq_keeponly_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM Unsorted SortedByCoordinate --outSAMunmapped Within "${X[@]}" --outSAMfilter KeepOnlyAddedReferences
 run star_addseq_keepall_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted --outSAMunmapped Within KeepPairs --quantMode TranscriptomeSAM GeneCounts "${X[@]}" --outSAMfilter KeepAllAddedReferences
 run star_addseq_2pass_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM Unsorted --twopassMode Basic --sjdbInsertSave All "${X[@]}"
+# STARsolo's CB / UB tags (STAR 2.7.11b, its own index), and per-cell allele counts: cellsnp-lite's (cubam) on its
+# sorted BAM, at sites with and without the chr prefix, some multi-allelic or indels (skipped)
+mkdir -p star2711b_chr19
+"$STAR_NEW" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star2711b_chr19 --genomeFastaFiles chr19.fa \
+    --sjdbGTFfile chr19.gtf --sjdbOverhang 100 --genomeSAindexNbases 11 --outFileNamePrefix star2711b_chr19/ > /dev/null
+CBUB=(--readFilesIn reads_se.fq reads_bc.fq --soloType CB_UMI_Simple --soloCBwhitelist wl_3M.txt --soloUMIlen 12
+      --soloUMIdedup 1MM_All --outSAMtype BAM SortedByCoordinate --outSAMattributes NH HI AS nM CB UB)
+run star2711b_cbub --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}"
+run star2711b_cbub_all --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures Gene SJ GeneFull --outSAMunmapped Within --outFilterType BySJout
+run star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull
+awk -F'\t' -v OFS='\t' '/^#/{print; next} {n++} n%7==0{$1="19"} n%11==0{$5=$5",G"} n%13==0{$5=$5"T"} {print}' \
+    chr19_se.vcf > chr19_sites.vcf
+samtools view star2711b_cbub/Aligned.sortedByCoord.out.bam | grep -o 'CB:Z:[ACGT]*' | cut -c6- | sort -u | sort -r \
+    | awk 'NR%2' > snp_barcodes.txt
+printf 'AAAAAAAAAAAAAAAA\nNOTABARCODE\n' >> snp_barcodes.txt
+"$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
+"$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub/cellsnp_maf --UMItag UB --cellTAG CB --minCOUNT 2 --minMAF 0.05 > /dev/null
 echo "test data in $D"

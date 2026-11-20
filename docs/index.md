@@ -67,6 +67,7 @@ How the output is tested against STAR, and the options it follows.
 
 install
 aligning
+alleles
 genome
 ```
 

@@ -1,0 +1,77 @@
+# Allele counts per cell
+
+With STARsolo, custar can count the alleles of each cell at known sites while
+it aligns, without writing a BAM file. The counts are the ones cellsnp-lite
+gives on the sorted BAM, in the same files, so vireo, numbat and other tools
+read them as they are.
+
+```bash
+custar --genomeDir star_index --readFilesIn R2.fq.gz R1.fq.gz --outFileNamePrefix out/ \
+    --soloType Droplet --soloCBwhitelist 3M-february-2018.txt --soloUMIlen 12 \
+    --outSAMtype None --soloSNPsites snps.vcf.gz --soloSNPbarcodes cells.txt --soloSNPminCOUNT 2
+```
+
+This writes `out/Solo.out/SNP/`: `cellSNP.base.vcf`, `cellSNP.samples.tsv`
+and the `cellSNP.tag.AD.mtx`, `DP` and `OTH` matrices, the files of
+`cellsnp-lite -s Aligned.sortedByCoord.out.bam -b cells.txt -R snps.vcf.gz
+--cellTAG CB --UMItag UB --minCOUNT 2`. The STARsolo matrices are written as
+usual.
+
+These options are custar's own. STAR has none of them.
+
+| Option | |
+|---|---|
+| `--soloSNPsites` | The sites: a VCF, plain or gzipped. Only the chromosome, position, REF and ALT are read. |
+| `--soloSNPbarcodes` | The cells, one barcode per line, in the order of the output. Without it, every barcode with a counted read at a site, sorted. |
+| `--soloSNPminCOUNT`, `--soloSNPminMAF` | A site is kept when its total count is at least this (20 by default) and its minor allele is at least this fraction of it (0). |
+| `--soloSNPminMAPQ`, `--soloSNPminLEN` | Reads with at least this MAPQ (20: STAR's unique reads) and this many aligned bases (30). |
+
+## What is counted
+
+The rules are those of cellsnp-lite 1.2.3 in mode 1a, as cubam implements
+them:
+
+- A read counts at a site when one of its aligned bases covers it. A
+  deletion, an intron or a soft clip at the site does not count.
+- The read must be uniquely mapped, with at least 30 aligned bases, and
+  STARsolo must have given it a barcode in the list.
+- Each (site, cell, UMI) counts once: the base of the first read of that UMI
+  in the sorted BAM.
+- Sites with more than two alleles, or a REF or ALT longer than one base, are
+  skipped. Chromosome names match with or without the `chr` prefix.
+- REF and ALT come from the VCF. When ALT is `.`, it is the most frequent
+  other base.
+
+The cell barcode and UMI are those of the `CB` and `UB` tags below.
+
+## CB and UB tags
+
+`--outSAMattributes NH HI AS nM CB UB` adds the cell barcode and the
+corrected UMI to the sorted BAM, as STAR 2.7.3a and later do (STAR 2.7.2a
+cannot write them):
+
+- `CB`: the barcode STARsolo assigned to the read (an exact match, a single
+  one-mismatch match, or several resolved by their probabilities), `-` when
+  it has none.
+- `UB`: for reads STARsolo counts in a gene, the UMI after the 1MM_All
+  correction within the read's cell and gene. A UMI one mismatch from
+  another becomes the UMI of its group with the most reads. Other reads with
+  a barcode keep their UMI. Reads without a barcode get `-`.
+
+The gene is from `Gene`, or from the first feature of `--soloFeatures` when
+`Gene` is not counted, as in STAR. The tags need `--outSAMtype BAM
+SortedByCoordinate`, a whitelist and `--soloUMIdedup 1MM_All` first.
+
+Barcodes in the list are matched as they are: a Cell Ranger `barcodes.tsv.gz`
+has a `-1` suffix that STARsolo's barcodes do not have.
+
+## Validation
+
+The tests compare custar with STAR 2.7.11b on mouse chr19 reads. The sorted
+BAM records are the same bytes, CB and UB included, with `--outSAMunmapped
+Within`, `--outFilterType BySJout` and each feature. The allele counts are
+the same files as cubam's cellsnp-lite on STAR 2.7.11b's sorted BAM.
+
+On 5 million mouse 10x reads with 2 million sites, the counts are the same
+files as cubam's on custar's sorted BAM. Counting adds a few seconds to a run
+of about 27 s.
