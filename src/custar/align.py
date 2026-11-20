@@ -931,20 +931,23 @@ def chimeric_mult(reads: Reads, res, nW2, waoff, win_job, outs, slots: Slots, sk
     cands, recs_l = [], []
     k = K.kernel("chim_mult")
     pairs = K.kernel("chim_mult_pairs")
+    tr_off_h = tr_off.get()
+    off = cp.empty_like(tr_off)  # each range's offsets from its first transcript, at its reads' places
     a = 0
     while a < n:
         b = int(np.searchsorted(cum, (cum[a - 1] if a else 0) + budget, side="right"))
         b = min(max(b, a + 1), n)
-        lo, hi = int(tr_off[a]), int(tr_off[b])
-        if hi > lo:  # (the reads outside [a, b) have no transcripts in the range's offsets)
-            off = cp.minimum(cp.maximum(tr_off, cp.uint64(lo)), cp.uint64(hi)) - cp.uint64(lo)
+        lo, hi = int(tr_off_h[a]), int(tr_off_h[b])
+        if hi > lo:  # (the kernels only look at the reads a..b-1, and their offsets a..b)
+            off[a : b + 1] = tr_off[a : b + 1] - cp.uint64(lo)
             nf = hi - lo
             ftr, fro = cp.empty(nf, cp.uint64), cp.empty(2 * nf, cp.uint64)
             fread, fstr, fsc = cp.empty(nf, cp.uint32), cp.empty(nf, cp.uint32), cp.empty(nf, cp.int32)
             fok = cp.empty(nf, cp.uint8)
-            K.kernel("chim_mult_flat")(_grid(b), (BLOCK,), (np.int32(b), off, nW2, waoff, win_job, outs,
-                                                            slots.slotptr, slots.idxptr, reads.Lread, reads.rlen0,
-                                                            reads.rlen1, ftr, fread, fro, fstr, fsc, fok))
+            K.kernel("chim_mult_flat")(_grid(b - a), (BLOCK,), (np.int32(b), np.int32(a), off, nW2, waoff, win_job,
+                                                                outs, slots.slotptr, slots.idxptr, reads.Lread,
+                                                                reads.rlen0, reads.rlen1, ftr, fread, fro, fstr, fsc,
+                                                                fok))
             ccount = cp.zeros(nf, dtype=cp.uint32)
             gate = (fro, fstr, fsc, fok, reads.rlen0, reads.rlen1, mnc)
             pairs(_grid(nf * 32), (BLOCK,), (np.int64(nf), off, fread, *gate, ccount, 0, 0))
@@ -955,16 +958,16 @@ def chimeric_mult(reads: Reads, res, nW2, waoff, win_job, outs, slots: Slots, sk
             common = (off, ftr, fro, fstr, fsc, coff, cq, mnc, reads.R0, reads.R2, reads.roff, reads.Lread,
                       reads.rlen0, reads.rlen1, np.int32(merged))
             cnt = cp.zeros(b, dtype=cp.uint32)
-            k(_grid(b), (BLOCK,), (np.int32(b), 0, *common, cnt, 0, 0))
+            k(_grid(b - a), (BLOCK,), (np.int32(b - a), np.int32(a), 0, *common, cnt, 0, 0))
             count[a:b] = cnt[a:]
             cand = (cp.flatnonzero(cnt[a:]) + a).astype(cp.uint32)
             ro = _scan(cnt[cand].astype(cp.uint64))
             recs = cp.empty(max(int(ro[-1]), 1) * size, dtype=cp.uint8)
             if cand.size:
-                k(_grid(int(cand.size)), (BLOCK,), (np.int32(cand.size), cand, *common, cnt, ro, recs))
+                k(_grid(int(cand.size)), (BLOCK,), (np.int32(cand.size), np.int32(0), cand, *common, cnt, ro, recs))
                 cands.append(cand)
                 recs_l.append(recs[: int(ro[-1]) * size])
-            del off, ftr, fro, fstr, fsc, coff, cq, common, cnt, recs
+            del ftr, fro, fstr, fsc, coff, cq, common, cnt, recs
         a = b
     cand = cp.concatenate(cands) if cands else cp.zeros(0, cp.uint32)
     recs = cp.concatenate(recs_l) if recs_l else cp.empty(0, cp.uint8)

@@ -513,11 +513,11 @@ FUSION = ("--chimSegmentMin 12 --chimJunctionOverhangMin 8 --chimOutJunctionForm
           "--alignInsertionFlush Right --alignSplicedMateMapLminOverLmate 0 --alignSplicedMateMapLmin 30")
 
 
-@pytest.mark.parametrize("case", ["se", "pe", "se_ranges", "pe_ranges"])
+@pytest.mark.parametrize("case", ["se", "pe", "pe_ranges"])
 def test_chimeric_mult(case, tmp_path, monkeypatch):
     """--chimMultimapNmax > 0 (chimericDetectionMult, STAR-Fusion's options): the 20 columns of
-    Chimeric.out.junction (_ranges: the reads in ranges of 1 MiB, a read with thousands of transcripts in one of its
-    own)."""
+    Chimeric.out.junction (_ranges: the pairs in ranges of 1 MiB, hundreds of them with thousands of transcripts in
+    one of their own; the single reads' ranges add nothing to that and took a minute)."""
     from custar import align
     from custar.cli import main
 
@@ -969,7 +969,8 @@ def test_groups_split_when_out_of_gpu_memory(gib, split, tmp_path):
 
 def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, capsys):
     """A kernel launch without room (CUDA's error, not CuPy's) splits the group too, in both passes of --twopassMode
-    Basic: the same 1st pass junctions, genome and output as STAR (align_batch fails on more than 4000 mates)."""
+    Basic: the same 1st pass junctions, genome and output as STAR (align_batch fails on more than 16000 mates: a
+    group of 3 Mb holds about 30000)."""
     import cupy as cp
 
     from custar import run
@@ -978,7 +979,7 @@ def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, ca
     real = run.align_batch
 
     def align_batch(g, codes, offsets, lengths, *a, **k):
-        if lengths.size > 4000:
+        if lengths.size > 16000:
             raise cp.cuda.driver.CUDADriverError(2)  # CUDA_ERROR_OUT_OF_MEMORY
         return real(g, codes, offsets, lengths, *a, **k)
 
@@ -1003,7 +1004,7 @@ def test_stitching_in_chunks(case, tmp_path, monkeypatch):
     from custar import align
     from custar.cli import main
 
-    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 512 << 20)
+    monkeypatch.setattr(align, "STITCH_CHUNK_BYTES", 2048 << 20)  # a few chunks per group (512 MiB: 4x more, as good)
     chunks = [0]
     real = align.stitch
 

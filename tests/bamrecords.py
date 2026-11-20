@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import gzip
 import struct
+
+try:  # (5x faster than gzip)
+    from isal.igzip import decompress
+except ImportError:  # pragma: no cover
+    from gzip import decompress
 
 
 def records(path) -> list[bytes]:
-    data = gzip.decompress(open(path, "rb").read())
+    data = decompress(open(path, "rb").read())
     assert data[:4] == b"BAM\1"
     (l_text,) = struct.unpack_from("<i", data, 4)
     p = 8 + l_text
@@ -27,6 +31,6 @@ def records(path) -> list[bytes]:
 def header(path) -> str:
     """The header text of a BAM file."""
     with open(path, "rb") as fh:
-        data = gzip.decompress(fh.read())
+        data = decompress(fh.read())
     (l_text,) = struct.unpack_from("<i", data, 4)
     return data[8 : 8 + l_text].decode()
