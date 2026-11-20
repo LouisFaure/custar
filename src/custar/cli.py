@@ -21,6 +21,10 @@ custar options:
   --genomePacked        keep the genome as 2 bits per base on the GPU (4x less memory for it; the same results)
   --verbose             print the time of each step
 
+Options of later STAR versions (the output of STAR 2.7.11b):
+  --clipAdapterType CellRanger4 [--clip5pAdapterSeq SEQ]
+                        clip the 5' TSO (10x by default) and the 3' polyA tail of single reads, as Cell Ranger 4+
+
 custar extensions of STARsolo (--soloType Droplet with a whitelist):
   --outSAMattributes ... CB UB
                         the cell barcode and corrected UMI in the sorted BAM, as STAR >= 2.7.3a

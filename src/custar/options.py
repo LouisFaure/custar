@@ -124,6 +124,9 @@ class StarOptions:
     clip3pAfterAdapterNbases: tuple = (0,)
     clip3pAdapterSeq: tuple = ("-",)
     clip3pAdapterMMp: tuple = (0.1,)
+    # STAR >= 2.7.9a: Hamming (2.7.2a's clipping), or CellRanger4 (5' TSO by opal, 3' polyA), with clip5pAdapterSeq
+    clipAdapterType: str = "Hamming"
+    clip5pAdapterSeq: tuple = ("-",)
     outSAMattrIHstart: int = 1
     outSAMstrandField: str = "None"
     outSJfilterReads: str = "All"
@@ -170,6 +173,28 @@ class StarOptions:
 
 ATTR_CODES = {"NH": 1, "HI": 2, "AS": 3, "nM": 4, "NM": 5, "MD": 6, "jM": 7, "jI": 8, "XS": 9, "MC": 10, "ch": 11,
               "RG": 12, "vA": 13, "vG": 14, "vW": 15}
+CR4_TSO = "AAGCAGTGGTATCAACGCAGAGTACATGGG"  # ParametersClip::initialize: the 10x TSO of --clipAdapterType CellRanger4
+
+
+def cr4_adapter(opt: StarOptions):
+    """The codes of the 5' adapter of --clipAdapterType CellRanger4 (None for Hamming), as ParametersClip checks it."""
+    if opt.clipAdapterType == "Hamming":
+        if any(x != "-" for x in opt.clip5pAdapterSeq):
+            raise ValueError("--clip5pAdapterSeq is only supported with --clipAdapterType CellRanger4")
+        return None
+    if opt.clipAdapterType != "CellRanger4":
+        raise ValueError(f"--clipAdapterType {opt.clipAdapterType}: Hamming or CellRanger4")
+    if any(x != "-" for x in opt.clip3pAdapterSeq):
+        raise ValueError("--clipAdapterType CellRanger4 uses fixed sequences for 3' polyA adapters: no "
+                         "--clip3pAdapterSeq")
+    if len(opt.clip5pAdapterSeq) > 1 and opt.clip5pAdapterSeq[1] != "-":
+        raise ValueError("--clipAdapterType CellRanger4: only a 5' adapter for the 1st mate")
+    seq = CR4_TSO if opt.clip5pAdapterSeq[0] == "-" else opt.clip5pAdapterSeq[0]
+    if len(seq) > 64:
+        raise ValueError("--clip5pAdapterSeq: at most 64 bases")
+    return [{"A": 0, "C": 1, "G": 2, "T": 3}.get(c, 4) for c in seq.upper()]
+
+
 SOLO_TAGS = ("CB", "UB")  # STAR >= 2.7.3a: STARsolo's barcode and corrected UMI, in the sorted BAM
 
 

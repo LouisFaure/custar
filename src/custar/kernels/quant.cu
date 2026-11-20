@@ -198,7 +198,7 @@ extern "C" __global__ void tr_bam(const AlnT* alns, u64 n, const u64* off, const
                                   const int* lengths, int paired, const int* filt, const u8* rgs,
                                   const u32* rg_off, const u32* rg_lens, const u32* fidx, const u64* attr, int nattr,
                                   const u8* xb, const long long* xb_off, const int* xb_len, const int* wasp,
-                                  u8* outb, const u64* out_off, u64* out_len) {
+                                  u8* outb, const u64* out_off, u64* out_len, const u32* clip5) {
     u64 k = (u64)blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
     const AlnT& aT = alns[k];
@@ -241,7 +241,8 @@ extern "C" __global__ void tr_bam(const AlnT* alns, u64 n, const u64* off, const
         u32 e1 = (imate == 0 ? 0 : iExMate + 1);
         u32 Mate = aT.frag[e1];
         u64 lenOrigMate = (u64)lengths[flagPaired ? 2 * t + Mate : t];
-        mate_cigar(tr, imate, iExMate, leftMate, readLength, lenOrigLeft, lenOrigMate, cig[imate], ex1[imate], ex2[imate]);
+        mate_cigar(tr, imate, iExMate, leftMate, readLength, lenOrigLeft, lenOrigMate, cig[imate], ex1[imate], ex2[imate],
+                   clip5, t);
     }
     for (u32 imate = 0; imate < nMates; imate++) {
         u64 rec0 = w.n;

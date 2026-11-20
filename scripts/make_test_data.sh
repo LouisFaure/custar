@@ -217,4 +217,8 @@ printf 'AAAAAAAAAAAAAAAA\nNOTABARCODE\n' >> snp_barcodes.txt
     -O star2711b_cbub/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
 "$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
     -O star2711b_cbub/cellsnp_maf --UMItag UB --cellTAG CB --minCOUNT 2 --minMAF 0.05 > /dev/null
+# --clipAdapterType CellRanger4 (STAR >= 2.7.9a: 5' TSO by opal, 3' polyA), with STARsolo and alone
+run star2711b_cr4_solo --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outSAMattributes NH HI AS nM NM MD CB UB --outSAMunmapped Within --clipAdapterType CellRanger4
+run star2711b_cr4_q --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype BAM Unsorted --quantMode TranscriptomeSAM GeneCounts
+run star2711b_cr4_sam --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype SAM
 echo "test data in $D"

@@ -163,7 +163,8 @@ class TranscriptomeSAM:
                     batch.name_offsets.astype(cp.int64), batch.name_lengths.astype(cp.int32), batch.seqs, batch.quals,
                     batch.offsets.astype(cp.int64), batch.lengths.astype(cp.int32), np.int32(paired), batch.filt,
                     rgs, rg_off, rg_len, fidx, self.attrs, np.int32(self.attrs.size), *extras(batch, text=False),
-                    wasp if wasp is not None else 0, outb, ooff, olen)
+                    wasp if wasp is not None else 0, outb, ooff, olen,
+                    al.reads.clip5 if al.reads.clip5 is not None else 0)
 
         grid = ((total + BLOCK - 1) // BLOCK,)
         bk(grid, (BLOCK,), bargs(0, 0, lens))

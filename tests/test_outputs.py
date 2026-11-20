@@ -183,6 +183,40 @@ def test_solo_cbub(case, tmp_path):
     assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(bam)
 
 
+def test_cr4_solo(tmp_path):
+    """--clipAdapterType CellRanger4 (STAR 2.7.11b: the 5' TSO by opal's overlap alignment, the 3' polyA tail) with
+    STARsolo: the sorted BAM of STAR 2.7.11b byte for byte, the clipped bases soft-clipped, CB / UB, unmapped reads."""
+    from custar.cli import main
+
+    gdir, wl, ref = need("star_chr19_dense", "wl_3M.txt", "star2711b_cr4_solo/Aligned.sortedByCoord.out.bam")
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
+          "HI", "AS", "nM", "NM", "MD", "CB", "UB", "--outSAMunmapped", "Within", "--clipAdapterType", "CellRanger4"])
+    assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
+    assert (tmp_path / "SJ.out.tab").read_bytes() == (ref.parent / "SJ.out.tab").read_bytes()
+
+
+@pytest.mark.parametrize("case", ["q", "sam"])
+def test_cr4_outputs(case, tmp_path):
+    """--clipAdapterType CellRanger4 alone: the BAM, transcriptome BAM, gene counts, SJ.out.tab and SAM of STAR
+    2.7.11b."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", f"star2711b_cr4_{case}")
+    out = ["--outSAMtype", "BAM", "Unsorted", "--quantMode", "TranscriptomeSAM", "GeneCounts"] if case == "q" else \
+        ["--outSAMtype", "SAM"]
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), "--outFileNamePrefix", f"{tmp_path}/",
+          "--groupBases", "3000000", "--clipAdapterType", "CellRanger4", *out])
+    if case == "q":
+        for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
+            assert records(tmp_path / f) == records(ref / f), f
+        for f in ["ReadsPerGene.out.tab", "SJ.out.tab"]:
+            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+    else:
+        mine = [x for x in (tmp_path / "Aligned.out.sam").read_text().splitlines() if not x.startswith("@")]
+        theirs = [x for x in (ref / "Aligned.out.sam").read_text().splitlines() if not x.startswith("@")]
+        assert mine == theirs
+
+
 SNP_FILES = ["cellSNP.base.vcf", "cellSNP.samples.tsv", "cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx",
              "cellSNP.tag.OTH.mtx"]
 
