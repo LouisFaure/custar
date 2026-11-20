@@ -248,6 +248,8 @@ def align_reads(
             raise ValueError("--chimOutJunctionFormat: 0 or 1")
         if solo is not None:
             raise ValueError("chimeric detection with STARsolo: not supported")
+        if opt.clipAdapterType != "Hamming":
+            raise ValueError("chimeric detection with --clipAdapterType CellRanger4: not supported")
     if sam and opt.varVCFfile != "-" and ({13, 14, 15} & set(derived(opt)["attr"])):
         raise ValueError("vA, vG and vW are BAM attributes (STAR's SAM output has none)")
     if opt.waspOutputMode == "SAMtag" and not (unsorted or sorted_coord):
@@ -485,7 +487,7 @@ def _align(g, batch, paired: bool, opt, **kw):
     import cupy as cp
 
     try:
-        return align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, **kw)
+        return align_batch(g, batch.codes, batch.offsets, batch.lengths, paired, opt, seqs=batch.seqs, **kw)
     except (cp.cuda.memory.OutOfMemoryError, StitchTooBig) as e:
         raise _TooBig from e
     except cp.cuda.driver.CUDADriverError as e:  # a kernel launch without room for its local memory

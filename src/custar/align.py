@@ -57,12 +57,15 @@ class Reads:
     rlen0: object
     rlen1: object
     mm: object = None  # the length for outFilterMismatchNoverReadLmax: rlen0 + rlen1, the pair's for merged mates
+    clip5: object = None  # --clipAdapterType CellRanger4: the bases clipped at the 5' end of each read (cupy uint32)
 
     def __len__(self) -> int:
         return int(self.Lread.shape[0])
 
 
-def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False) -> Reads:
+def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False, cr4_tso=None, seqs=None) -> Reads:
+    """The read arrays of a batch. cr4_tso: the codes of the 5' adapter of --clipAdapterType CellRanger4 (single
+    reads), found in ``seqs`` (the bases as in the files)."""
     import cupy as cp
 
     n = int(lengths.shape[0]) // (2 if paired else 1)
@@ -77,12 +80,21 @@ def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False) -> 
     rlen0 = cp.empty(n, dtype=cp.uint32)
     rlen1 = cp.empty(n, dtype=cp.uint32)
     mm = cp.empty(n, dtype=cp.uint32)
+    cr4 = clip5 = 0
+    if cr4_tso is not None:
+        if paired:
+            raise ValueError("--clipAdapterType CellRanger4: single reads only")
+        cr4 = cp.empty(n, dtype=cp.uint8)
+        q = cp.asarray(np.asarray(cr4_tso, dtype=np.uint8))
+        K.kernel("cr4_tso")(_grid(n), (BLOCK,), (np.int32(n), seqs, offsets.astype(cp.int64),
+                                                  lengths.astype(cp.int32), q, np.int32(q.size), cr4))
+        clip5 = cp.empty(n, dtype=cp.uint32)
     K.kernel("build_reads")(
         _grid(n), (BLOCK,),
         (codes, offsets.astype(cp.int64), lengths.astype(cp.int32), np.int32(paired), np.int32(n), roff, R0, R1, R2,
-         Lread, rlen0, rlen1, mm, np.int32(noclip)),
+         Lread, rlen0, rlen1, mm, np.int32(noclip), cr4, clip5),
     )
-    return Reads(R0, R1, R2, roff, Lread, rlen0, rlen1, mm)
+    return Reads(R0, R1, R2, roff, Lread, rlen0, rlen1, mm, clip5=clip5 if cr4_tso is not None else None)
 
 
 @dataclass
@@ -1053,12 +1065,17 @@ def _merge_chim(ch, chm, mult: bool):
     return cand[order], recs[idx].reshape(-1), first
 
 
-def align_batch(g: Genome, codes, offsets, lengths, paired: bool, opt: StarOptions, chim: bool = False) -> Aligned:
+def align_batch(g: Genome, codes, offsets, lengths, paired: bool, opt: StarOptions, chim: bool = False,
+                seqs=None) -> Aligned:
     """Every stage of STAR's mapping for one batch of reads (mates alternate when paired). chim: detect the
-    chimeric reads too (--chimSegmentMin > 0, not in the second stage of BySJout)."""
+    chimeric reads too (--chimSegmentMin > 0, not in the second stage of BySJout). seqs: the bases as in the files
+    (--clipAdapterType CellRanger4)."""
     import cupy as cp
 
-    reads = build_reads(codes, offsets, lengths, paired)
+    from .options import cr4_adapter
+
+    tso = cr4_adapter(opt)
+    reads = build_reads(codes, offsets, lengths, paired, cr4_tso=tso, seqs=seqs)
     mp = _map(reads, g, opt)
     mult = opt.chimMultimapNmax > 0
     detect = chimeric_mult if mult else chimeric

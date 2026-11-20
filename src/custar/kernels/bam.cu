@@ -125,6 +125,7 @@ struct BamIn {
     const long long* xt_off;
     const int* xt_len;
     const int* wasp;  // per read: waspType (vW), -1 for none
+    const u32* clip5;  // per read: the bases clipped at its 5' end (--clipAdapterType CellRanger4), or null
 };
 
 __device__ __forceinline__ void w_extra_bam(Writer& w, const BamIn& in, u32 row) {
@@ -202,13 +203,13 @@ __device__ __forceinline__ void w_dec(Writer& w, u64 x) {
 
 // the CIGAR of one mate (alignBAM and calcCIGAR), and its exons iEx1..iEx2
 __device__ void mate_cigar(const Tr& trOut, u32 imate, u32 iExMate, u64 leftMate, const u64* readLength,
-                           u64 lenOrigLeft, u64 lenOrigMate, Cig& c, u32& iEx1, u32& iEx2) {
+                           u64 lenOrigLeft, u64 lenOrigMate, Cig& c, u32& iEx1, u32& iEx2, const u32* clip5, u32 t) {
     iEx1 = (imate == 0 ? 0 : iExMate + 1);
     iEx2 = (imate == 0 ? iExMate : trOut.nExons - 1);
     // clipped bases: clip5pNtotal on the 5' side of the mate, clip3pNtotal (clip3p, adapter, clip3pAfterAdapter: what
     // is left of the original read) on the 3' side
     u32 Mate = trOut.exFrag[iEx1];
-    u64 c5 = par.clip5pNbases[Mate];
+    u64 c5 = clip5 ? clip5[t] : par.clip5pNbases[Mate];  // (--clipAdapterType CellRanger4: per read)
     u64 rl = readLength[Mate];
     u64 c3 = lenOrigMate >= c5 + rl ? lenOrigMate - c5 - rl
                                     : par.clip3pNbases[Mate] + par.clip3pAfterAdapterNbases[Mate];
@@ -340,7 +341,7 @@ __device__ void split_mates(const Tr& trOut, u32 t, const BamIn& in, const u64* 
         u32 Mate = trOut.exFrag[e1];
         u64 lenOrigMate = (u64)in.lengths[flagPaired ? 2 * t + Mate : t];
         mate_cigar(trOut, imate, m.iExMate, m.leftMate, readLength, lenOrigLeft, lenOrigMate, m.cig[imate],
-                   m.ex1[imate], m.ex2[imate]);
+                   m.ex1[imate], m.ex2[imate], in.clip5, t);
     }
 }
 
@@ -725,7 +726,7 @@ __device__ u64 alignSAM(Writer& w, const Tr& trOut, u32 nTrOut, u32 iTrOut, u32 
         u32 Mate = trOut.exFrag[e1];
         u64 lenOrigMate = (u64)in.lengths[flagPaired ? 2 * t + Mate : t];
         mate_cigar(trOut, imate, iExMate, leftMate, readLength, lenOrigLeft, lenOrigMate, cig[imate], ex1[imate],
-                   ex2[imate]);
+                   ex2[imate], in.clip5, t);
     }
     const u8* R = (trOut.roStr == 0 ? in.R0 : in.R2) + in.roff[t];
     u64 start = w.n;
@@ -1085,7 +1086,7 @@ __device__ __forceinline__ void bam_records_impl(const u32* recs, int n, const R
                                        const u32* chrn_len, const u32* chim_idx, const ChimRec* chim_recs,
                                        const u8* xb, const long long* xb_off, const int* xb_len, const u8* xt,
                                        const long long* xt_off, const int* xt_len, const int* wasp,
-                                       const int* wasp_chim){
+                                       const int* wasp_chim, const u32* clip5) {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
     BamIn in = {};
@@ -1095,6 +1096,7 @@ __device__ __forceinline__ void bam_records_impl(const u32* recs, int n, const R
     in.chrn = chrn; in.chrn_off = chrn_off; in.chrn_len = chrn_len;
     in.xb = xb; in.xb_off = xb_off; in.xb_len = xb_len; in.xt = xt; in.xt_off = xt_off; in.xt_len = xt_len;
     in.wasp = wasp;
+    in.clip5 = clip5;
     u32 t = recs[2 * k];
     u32 f = fidx[t];
     in.rg = rgs + rg_off[f];
@@ -1186,8 +1188,8 @@ extern "C" __global__ void bam_records(const u32* recs, int n, const ReadRes* re
                                        const u32* chrn_len, const u32* chim_idx, const ChimRec* chim_recs,
                                        const u8* xb, const long long* xb_off, const int* xb_len, const u8* xt,
                                        const long long* xt_off, const int* xt_len, const int* wasp,
-                                       const int* wasp_chim) {
-    bam_records_impl<false>(recs, n, res, slotptr, rlen0, rlen1, names, name_off, name_len, seqs, quals, offsets, lengths, paired, out, out_off, out_len, out_nrec, rec_off, keys, R0, R2, roff, rgs, rg_off, rg_len, fidx, filt, unmapped, sorted, first_read, read_ids, sam, chrn, chrn_off, chrn_len, chim_idx, chim_recs, xb, xb_off, xb_len, xt, xt_off, xt_len, wasp, wasp_chim);
+                                       const int* wasp_chim, const u32* clip5) {
+    bam_records_impl<false>(recs, n, res, slotptr, rlen0, rlen1, names, name_off, name_len, seqs, quals, offsets, lengths, paired, out, out_off, out_len, out_nrec, rec_off, keys, R0, R2, roff, rgs, rg_off, rg_len, fidx, filt, unmapped, sorted, first_read, read_ids, sam, chrn, chrn_off, chrn_len, chim_idx, chim_recs, xb, xb_off, xb_len, xt, xt_off, xt_len, wasp, wasp_chim, clip5);
 }
 
 extern "C" __global__ void bam_records_chim(const u32* recs, int n, const ReadRes* res, const u64* slotptr,
@@ -1202,8 +1204,8 @@ extern "C" __global__ void bam_records_chim(const u32* recs, int n, const ReadRe
                                        const u32* chrn_len, const u32* chim_idx, const ChimRec* chim_recs,
                                        const u8* xb, const long long* xb_off, const int* xb_len, const u8* xt,
                                        const long long* xt_off, const int* xt_len, const int* wasp,
-                                       const int* wasp_chim) {
-    bam_records_impl<true>(recs, n, res, slotptr, rlen0, rlen1, names, name_off, name_len, seqs, quals, offsets, lengths, paired, out, out_off, out_len, out_nrec, rec_off, keys, R0, R2, roff, rgs, rg_off, rg_len, fidx, filt, unmapped, sorted, first_read, read_ids, sam, chrn, chrn_off, chrn_len, chim_idx, chim_recs, xb, xb_off, xb_len, xt, xt_off, xt_len, wasp, wasp_chim);
+                                       const int* wasp_chim, const u32* clip5) {
+    bam_records_impl<true>(recs, n, res, slotptr, rlen0, rlen1, names, name_off, name_len, seqs, quals, offsets, lengths, paired, out, out_off, out_len, out_nrec, rec_off, keys, R0, R2, roff, rgs, rg_off, rg_len, fidx, filt, unmapped, sorted, first_read, read_ids, sam, chrn, chrn_off, chrn_len, chim_idx, chim_recs, xb, xb_off, xb_len, xt, xt_off, xt_len, wasp, wasp_chim, clip5);
 }
 
 

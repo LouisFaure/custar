@@ -8,7 +8,8 @@ read them as they are.
 ```bash
 custar --genomeDir star_index --readFilesIn R2.fq.gz R1.fq.gz --outFileNamePrefix out/ \
     --soloType Droplet --soloCBwhitelist 3M-february-2018.txt --soloUMIlen 12 \
-    --outSAMtype None --soloSNPsites snps.vcf.gz --soloSNPbarcodes cells.txt --soloSNPminCOUNT 2
+    --clipAdapterType CellRanger4 --outSAMtype None \
+    --soloSNPsites snps.vcf.gz --soloSNPbarcodes cells.txt --soloSNPminCOUNT 2
 ```
 
 This writes `out/Solo.out/SNP/`: `cellSNP.base.vcf`, `cellSNP.samples.tsv`
@@ -25,6 +26,23 @@ These options are custar's own. STAR has none of them.
 | `--soloSNPbarcodes` | The cells, one barcode per line, in the order of the output. Without it, every barcode with a counted read at a site, sorted. |
 | `--soloSNPminCOUNT`, `--soloSNPminMAF` | A site is kept when its total count is at least this (20 by default) and its minor allele is at least this fraction of it (0). |
 | `--soloSNPminMAPQ`, `--soloSNPminLEN` | Reads with at least this MAPQ (20: STAR's unique reads) and this many aligned bases (30). |
+
+For 10x data, add `--clipAdapterType CellRanger4`. It clips the template
+switch oligo at the 5' end of the cDNA reads and the polyA tail at the 3'
+end, as Cell Ranger does before aligning (custar follows STAR 2.7.11b's
+version of it). Without it, a read that starts with the 30-base TSO only just
+passes STAR's filter on the aligned length, and one more mismatch makes it
+fail: such reads are lost far more often when they carry the alternative
+allele (74% against 27% for the reference allele, on reads of a human
+multiome sample). That biases the counts towards the reference.
+
+On that sample (178 million reads, 5,021 cells, the 1000 Genomes sites of
+numbat), the counts with `--clipAdapterType CellRanger4` match those of
+cellsnp-lite on Cell Ranger ARC's BAM for 99% of the (site, cell) entries,
+with 1% less depth and the same alternative allele fraction. Without the
+clipping, 89% match and the alternative allele counts are 13% lower. The rest
+of the difference comes from Cell Ranger's own barcode and UMI correction and
+its mapping quality for multimappers.
 
 ## What is counted
 

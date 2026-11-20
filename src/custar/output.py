@@ -159,7 +159,7 @@ def bam_records(al: Aligned, batch, paired: bool, sort_keys: bool = False, rg=No
                 np.int32(unmapped), np.int32(2 if sort_keys and both else int(sort_keys)), np.uint64(first_read),
                 getattr(batch, "read_ids", None) if getattr(batch, "read_ids", None) is not None else 0,
                 np.int32(sam), *chr_tab, chim_idx, chim_recs, *extras(batch),
-                *(wasp if wasp is not None else (0, 0)))
+                *(wasp if wasp is not None else (0, 0)), al.reads.clip5 if al.reads.clip5 is not None else 0)
 
     k(grid, (BLOCK,), args(0, 0, lens, nrec, 0, 0))
     off = _scan(lens)

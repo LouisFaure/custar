@@ -73,8 +73,8 @@ custar follows these STAR options (`custar --help` lists them all):
 ## Not supported
 
 - **Later STAR versions.** The options added after 2.7.2a, except STARsolo's
-  `CB` and `UB` tags (`--outSAMattributes CB UB`), tested against STAR
-  2.7.11b. See {doc}`alleles`, which also describes custar's per-cell allele
+  `CB` and `UB` tags (`--outSAMattributes CB UB`) and `--clipAdapterType
+  CellRanger4` (single reads), tested against STAR 2.7.11b. See {doc}`alleles`, which also describes custar's per-cell allele
   counts (`--soloSNPsites`).
 - **Thread order.** With several threads, STAR writes `Aligned.out.bam` in
   another order and draws the primary transcriptome alignments per thread;
