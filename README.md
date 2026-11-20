@@ -79,8 +79,9 @@ STAR options custar follows (`custar --help` lists them):
 Not supported: the options of STAR versions after 2.7.2a, except the `CB` and `UB` tags of STARsolo
 (`--outSAMattributes CB UB`) and `--clipAdapterType CellRanger4` (single reads), as STAR 2.7.11b writes them.
 
-custar's own addition: per-cell allele counts at known sites while aligning (`--soloSNPsites`), the files of
-cellsnp-lite on the sorted BAM, without writing it (see [docs/alleles.md](docs/alleles.md)).
+custar's own additions: per-cell allele counts at known sites while aligning (`--soloSNPsites`), the files of
+cellsnp-lite on the sorted BAM, without writing it (see [docs/alleles.md](docs/alleles.md)); the STARsolo matrices as
+`.h5ad` files (`--soloOutFormat h5ad`, with `custar[h5ad]`).
 
 On several threads STAR writes `Aligned.out.bam` in another order, and draws the primary transcriptome alignments
 per thread; the sorted BAM and the other files do not depend on the threads.

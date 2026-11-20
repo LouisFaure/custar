@@ -47,6 +47,10 @@ class Solo:
         self.strand = {"Unstranded": -1, "Forward": 0, "Reverse": 1}[opt.soloStrand]
         cols = {"1MM_NotCollapsed": 0, "1MM_All": 1, "1MM_Directional": 2}
         self.dedup = [cols[x] for x in opt.soloUMIdedup]
+        self.dedup_names = list(opt.soloUMIdedup)
+        self.formats = set(opt.soloOutFormat)
+        if not self.formats or not self.formats <= {"MTX", "h5ad"}:
+            raise ValueError("--soloOutFormat: MTX (STAR's files), h5ad, or both")
         self.out = list(opt.soloOutFileNames)
         if opt.soloCBwhitelist == "-":
             raise ValueError("--soloCBwhitelist is not defined (a file, or None)")
@@ -219,8 +223,10 @@ class Solo:
         return {"rows": rows, "match": match, "cb": cb, "umi": umi, "gene": ub_gene, "mm": mm_rows, "mcb": mcb_h,
                 "mq": mq_h}
 
-    def write(self, out_prefix: str, sj=None) -> None:
-        """sj: the junctions of SJ.out.tab (start, gap), for --soloFeatures SJ."""
+    def write(self, out_prefix: str, sj=None, g=None) -> None:
+        """sj: the junctions of SJ.out.tab (start, gap), for --soloFeatures SJ; g: the genome (their chromosomes in
+        the .h5ad files)."""
+        self._g = g
         exact_cnt = self.exact.get()[: self.wl.size].astype(np.int64)
         self.exact_cnt = exact_cnt
         d = Path(f"{out_prefix}{self.out[0]}")
@@ -306,14 +312,53 @@ class Solo:
             fh.write(f"{f:>50}:\n")  # setw(50) << featureName << ":\n"
             for name, v in zip(FEAT_STATS, feat, strict=True):
                 fh.write(f"{name:>50}{int(v):>15}\n")
-        with open(f"{out_prefix}{self.out[0]}{self.out[MATRIX[f]]}", "w") as fh:
-            fh.write("%%MatrixMarket matrix coordinate integer general\n%\n")
-            fh.write(f"{n_feat} {wl.size} {len(entries)}\n")
-            if len(entries):
-                cols = [entries[:, 1] + 1, entries[:, 0] + 1] + [entries[:, 2 + c] for c in self.dedup]
-                fh.flush()
-                fh.buffer.write(_rows_text(cols))
+        if "MTX" in self.formats:
+            with open(f"{out_prefix}{self.out[0]}{self.out[MATRIX[f]]}", "w") as fh:
+                fh.write("%%MatrixMarket matrix coordinate integer general\n%\n")
+                fh.write(f"{n_feat} {wl.size} {len(entries)}\n")
+                if len(entries):
+                    cols = [entries[:, 1] + 1, entries[:, 0] + 1] + [entries[:, 2 + c] for c in self.dedup]
+                    fh.flush()
+                    fh.buffer.write(_rows_text(cols))
+        if "h5ad" in self.formats:
+            self._write_h5ad(f, out_prefix, entries, wl, n_feat, sj)
         return wl
+
+    def _write_h5ad(self, f: str, out_prefix: str, entries: np.ndarray, wl: np.ndarray, n_feat: int, sj) -> None:
+        """Solo.out/<feature>.h5ad: cells (the barcodes with a count) x features, X the counts of the first
+        --soloUMIdedup, the others as layers (custar.h5ad)."""
+        import cupy as cp
+        import pandas as pd
+
+        from .h5ad import write_h5ad
+
+        cb = entries[:, 0]  # (sorted by barcode, then feature)
+        cells, start = np.unique(cb, return_index=True)
+        indptr = np.append(start, len(entries)).astype(np.int64)
+        obs = pd.DataFrame(index=pd.Index(decode(wl[cells], self.cbL), name="barcode"))
+        if f == "SJ":
+            g = self._g
+            s0 = np.asarray(sj["start"], dtype=np.int64)
+            chrom = np.asarray(g.chr_bin_host)[s0 >> g.gChrBinNbits].astype(np.int64)
+            cs = np.asarray(g.chr_start, dtype=np.int64)[chrom]
+            motif = np.asarray(sj["motif"], dtype=np.int64)
+            names = np.asarray(g.chr_names, dtype=object)[chrom]
+            start1, end1 = s0 + 1 - cs, s0 + np.asarray(sj["gap"], dtype=np.int64) - cs
+            var = pd.DataFrame({"chrom": names, "start": start1, "end": end1,
+                                "strand": np.where(motif == 0, 0, (motif + 1) % 2 + 1), "motif": motif,
+                                "annotated": np.asarray(sj["annot"], dtype=np.int64)},
+                               index=pd.Index([f"{c}:{a}-{b}" for c, a, b in zip(names, start1, end1, strict=True)],
+                                              name="junction"))
+        else:
+            var = pd.DataFrame({"gene_symbols": [n if n else i for i, n in zip(self.gene_ids, self.gene_names,
+                                                                                strict=True)],
+                                "feature_types": "Gene Expression"},
+                               index=pd.Index(list(self.gene_ids), name="gene_ids"))
+        values = {name: cp.asarray(entries[:, 2 + c].astype(np.float32))
+                  for name, c in zip(self.dedup_names, self.dedup, strict=True)}
+        uns = {"custar": {"feature": f, "soloUMIdedup": self.dedup_names}}
+        write_h5ad(f"{out_prefix}{self.out[0]}{f}.h5ad", indptr, cp.asarray(entries[:, 1].astype(np.int32)), values,
+                   obs, var, uns)
 
 
 _POW10 = np.array([math.pow(10.0, -q / 10.0) for q in range(34)])  # std::pow(10.0, -qin/10.0), qin 0..33
@@ -363,6 +408,17 @@ def _rows_text(cols) -> bytes:
         buf[pos + nd] = ord("\n") if i == len(cols) - 1 else ord(" ")
         pos = pos + nd + 1
     return buf.tobytes()
+
+
+def decode(values: np.ndarray, L: int) -> list[str]:
+    """Barcodes (2 bits per base) as strings."""
+    codes = np.empty((values.size, L), dtype=np.uint8)
+    v = values.astype(np.uint64)
+    for i in range(L - 1, -1, -1):
+        codes[:, i] = (v & np.uint64(3)).astype(np.uint8)
+        v >>= np.uint64(2)
+    chars = np.frombuffer(b"ACGT", dtype=np.uint8)[codes]
+    return [x.decode() for x in chars.view(f"S{L}").ravel()] if values.size else []
 
 
 def _write_barcodes(path, wl: np.ndarray, L: int) -> None:

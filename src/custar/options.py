@@ -151,6 +151,7 @@ class StarOptions:
     soloUMIdedup: tuple = ("1MM_All",)
     soloOutFileNames: tuple = ("Solo.out/", "genes.tsv", "barcodes.tsv", "matrix.mtx", "matrixSJ.mtx",
                                "matrixGeneFull.mtx")
+    soloOutFormat: tuple = ("MTX",)  # custar: MTX (STAR's files), h5ad (Solo.out/<feature>.h5ad), or both
     # custar: per-cell allele counts at known sites, as cellsnp-lite on the sorted BAM (alleles.py)
     soloSNPsites: str = "-"
     soloSNPbarcodes: str = "-"

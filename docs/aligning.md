@@ -104,7 +104,15 @@ custar writes the files that STAR writes, under `--outFileNamePrefix`:
 
 `Solo.out/`
 : With `--soloType Droplet`: the matrices, barcodes, features and stats of
-  STARsolo.
+  STARsolo. With `--soloOutFormat h5ad` (custar's option, `pip install
+  'custar[h5ad]'`), each feature's matrix is also, or instead with `h5ad`
+  alone, an AnnData file `Solo.out/<feature>.h5ad`: the cells with a count
+  as rows, the features as columns (gene IDs and symbols, or the junctions
+  of `SJ.out.tab`), the counts of the first `--soloUMIdedup` as `X` and the
+  others as layers. Its counts are compressed on the GPU, as
+  [GATAC](https://github.com/scverse/gatac) writes its matrices; any HDF5
+  reader reads the file. The files are about three times smaller than the
+  MTX ones.
 
 `Chimeric.out.junction`, `Chimeric.out.sam`
 : With chimeric detection (`--chimSegmentMin`).

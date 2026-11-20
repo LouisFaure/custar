@@ -217,6 +217,39 @@ def test_cr4_outputs(case, tmp_path):
         assert mine == theirs
 
 
+@pytest.mark.parametrize("formats", [["MTX", "h5ad"], ["h5ad"]])
+def test_solo_h5ad(formats, tmp_path, monkeypatch):
+    """--soloOutFormat h5ad: Solo.out/<feature>.h5ad (cells with a count x features, X the first --soloUMIdedup and
+    the others as layers) holds the counts of STAR's matrices; its chunks compressed on the GPU (1 KiB here: many
+    of them) read back by anndata. With h5ad alone, no matrix.mtx."""
+    import anndata as ad
+    import numpy as np
+
+    from custar import h5ad
+    from custar.cli import main
+
+    monkeypatch.setattr(h5ad, "CHUNK_BYTES", 1024)
+    gdir, wl, ref = need("star_chr19_dense", "wl_3M.txt", "star_solo_all/Solo.out")
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull",
+          "--soloUMIdedup", "1MM_All", "1MM_Directional", "--soloOutFormat", *formats])
+    out = tmp_path / "Solo.out"
+    assert (out / "matrix.mtx").exists() == ("MTX" in formats)
+    index = {b: i for i, b in enumerate((ref / "barcodes.tsv").read_text().split())}
+    sj = [x.split()[:3] for x in (ref.parent / "SJ.out.tab").read_text().splitlines()]
+    for f, m in [("Gene", "matrix.mtx"), ("SJ", "matrixSJ.mtx"), ("GeneFull", "matrixGeneFull.mtx")]:
+        a = ad.read_h5ad(out / f"{f}.h5ad")
+        cells = np.array([index[b] for b in a.obs_names])
+        x, d = a.X.tocoo(), a.layers["1MM_Directional"].tocoo()
+        mine = sorted(zip((x.col + 1).tolist(), (cells[x.row] + 1).tolist(), x.data.astype(int).tolist(),
+                          d.data.astype(int).tolist(), strict=True))
+        theirs = sorted(tuple(int(v) for v in r.split()) for r in (ref / m).read_text().splitlines()[3:])
+        assert mine == theirs, f
+        if f == "SJ":
+            assert list(a.var_names) == [f"{c}:{s}-{e}" for c, s, e in sj]
+        else:
+            assert list(a.var_names) == [r.split("\t")[0] for r in (ref / "genes.tsv").read_text().splitlines()]
+
+
 SNP_FILES = ["cellSNP.base.vcf", "cellSNP.samples.tsv", "cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx",
              "cellSNP.tag.OTH.mtx"]
 
