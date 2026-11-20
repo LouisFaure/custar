@@ -340,7 +340,7 @@ def align_reads(
     cbub = None
     if solo is not None:  # (before the sorted BAM: its CB / UB tags come from STARsolo's counts)
         t = time.perf_counter()
-        solo.write(str(out_prefix), sj_out)
+        solo.write(str(out_prefix), sj_out, gh)
         tm["solo_write"] = time.perf_counter() - t
         if rbc is not None:
             t = time.perf_counter()

@@ -26,6 +26,9 @@ Options of later STAR versions (the output of STAR 2.7.11b):
                         clip the 5' TSO (10x by default) and the 3' polyA tail of single reads, as Cell Ranger 4+
 
 custar extensions of STARsolo (--soloType Droplet with a whitelist):
+  --soloOutFormat MTX|h5ad ...
+                        MTX: STAR's matrix files (default); h5ad: Solo.out/<feature>.h5ad (cells x features,
+                        compressed on the GPU; needs custar[h5ad]); both together write both
   --outSAMattributes ... CB UB
                         the cell barcode and corrected UMI in the sorted BAM, as STAR >= 2.7.3a
   --soloSNPsites VCF    per-cell allele counts at these sites, as cellsnp-lite (mode 1a, --UMItag UB) on the

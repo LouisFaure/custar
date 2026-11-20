@@ -107,13 +107,9 @@ def _text_rows(cols) -> bytes:
 
 
 def _decode(values: np.ndarray, L: int) -> list[str]:
-    codes = np.empty((values.size, L), dtype=np.uint8)
-    v = values.astype(np.uint64)
-    for i in range(L - 1, -1, -1):
-        codes[:, i] = (v & np.uint64(3)).astype(np.uint8)
-        v >>= np.uint64(2)
-    chars = np.frombuffer(b"ACGT", dtype=np.uint8)[codes]
-    return [x.decode() for x in chars.view(f"S{L}").ravel()] if values.size else []
+    from .solo import decode
+
+    return decode(values, L)
 
 
 class ReadBarcodes:

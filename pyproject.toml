@@ -24,6 +24,11 @@ dependencies = [
   "numpy>=2",
 ]
 scripts.custar = "custar.cli:main"
+# --soloOutFormat h5ad: the STARsolo matrices as .h5ad files (compressed on the GPU, written with h5py)
+optional-dependencies.h5ad = [
+  "anndata>=0.10.8",
+  "h5py>=3.11",
+]
 optional-dependencies.rapids-cu12 = [
   "cupy-cuda12x[ctk]>=14",
   "nvidia-libnvcomp-cu12>=5.1,<6",  # cubam loads libnvcomp.so.5
@@ -44,6 +49,8 @@ bench = [
   "psutil>=6",
 ]
 test = [
+  "anndata>=0.10.8",
+  "h5py>=3.11",
   "pytest>=9",
   "pytest-xdist>=3.8",
 ]
