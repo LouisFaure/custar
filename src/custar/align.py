@@ -63,7 +63,13 @@ class Reads:
         return int(self.Lread.shape[0])
 
 
-def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False, cr4_tso=None, seqs=None) -> Reads:
+# STAR >= 2.7.9a re-reads the reads BySJout holds from its own FASTQ file, whose third line is a plain '+': the byte
+# ClipMate takes as the 5' clip of CellRanger4 (clippedInfo, written there by clipChunk for the input reads)
+CR4_HELD_CLIP = ord("+")
+
+
+def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False, cr4_tso=None, seqs=None,
+                cr4_held: bool = False) -> Reads:
     """The read arrays of a batch. cr4_tso: the codes of the 5' adapter of --clipAdapterType CellRanger4 (single
     reads), found in ``seqs`` (the bases as in the files)."""
     import cupy as cp
@@ -84,10 +90,13 @@ def build_reads(codes, offsets, lengths, paired: bool, noclip: bool = False, cr4
     if cr4_tso is not None:
         if paired:
             raise ValueError("--clipAdapterType CellRanger4: single reads only")
-        cr4 = cp.empty(n, dtype=cp.uint8)
-        q = cp.asarray(np.asarray(cr4_tso, dtype=np.uint8))
-        K.kernel("cr4_tso")(_grid(n), (BLOCK,), (np.int32(n), seqs, offsets.astype(cp.int64),
-                                                  lengths.astype(cp.int32), q, np.int32(q.size), cr4))
+        if cr4_held:  # (the second stage of BySJout)
+            cr4 = cp.full(n, CR4_HELD_CLIP, dtype=cp.uint8)
+        else:
+            cr4 = cp.empty(n, dtype=cp.uint8)
+            q = cp.asarray(np.asarray(cr4_tso, dtype=np.uint8))
+            K.kernel("cr4_tso")(_grid(n), (BLOCK,), (np.int32(n), seqs, offsets.astype(cp.int64),
+                                                      lengths.astype(cp.int32), q, np.int32(q.size), cr4))
         clip5 = cp.empty(n, dtype=cp.uint32)
     K.kernel("build_reads")(
         _grid(n), (BLOCK,),
@@ -1069,16 +1078,16 @@ def _merge_chim(ch, chm, mult: bool):
 
 
 def align_batch(g: Genome, codes, offsets, lengths, paired: bool, opt: StarOptions, chim: bool = False,
-                seqs=None) -> Aligned:
+                seqs=None, held: bool = False) -> Aligned:
     """Every stage of STAR's mapping for one batch of reads (mates alternate when paired). chim: detect the
     chimeric reads too (--chimSegmentMin > 0, not in the second stage of BySJout). seqs: the bases as in the files
-    (--clipAdapterType CellRanger4)."""
+    (--clipAdapterType CellRanger4). held: the reads BySJout held, in its second stage."""
     import cupy as cp
 
     from .options import cr4_adapter
 
     tso = cr4_adapter(opt)
-    reads = build_reads(codes, offsets, lengths, paired, cr4_tso=tso, seqs=seqs)
+    reads = build_reads(codes, offsets, lengths, paired, cr4_tso=tso, seqs=seqs, cr4_held=held)
     mp = _map(reads, g, opt)
     mult = opt.chimMultimapNmax > 0
     detect = chimeric_mult if mult else chimeric

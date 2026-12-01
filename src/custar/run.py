@@ -133,8 +133,9 @@ def align_reads(
         if opt.soloSNPsites != "-":
             if opt.soloSNPminMAPQ < 0 or opt.soloSNPminLEN < 0:
                 raise ValueError("--soloSNPminMAPQ, --soloSNPminLEN: 0 or more")
-            snp = CellSNP(opt, g.chr_names, g.chr_start)
+            snp = CellSNP(opt, g.chr_names, g.chr_start, g.chr_length)
         rbc = ReadBarcodes(solo, unmapped=unmapped_mode(opt) > 0)
+        solo.ub_needed = True
     paired = two and solo is None
     tm = {"wait_reads": 0.0, "align": 0.0, "records": 0.0, "write": 0.0, "stats": 0.0}
     rgs = rg_lines(opt)
@@ -162,7 +163,7 @@ def align_reads(
             whole = batch  # BySJout holds the reads with their barcode reads
             batch, bc = _split_mates(batch)
         t = time.perf_counter()
-        al = _align(g, batch, paired, opt, chim=chim and stage < 2)
+        al = _align(g, batch, paired, opt, chim=chim and stage < 2, held=stage == 2)
         if verbose:
             cp.cuda.Device().synchronize()
         tm["align"] += time.perf_counter() - t
@@ -225,7 +226,7 @@ def align_reads(
             if rbc is not None:
                 ids = (batch.read_ids.astype(cp.int64) if batch.read_ids is not None else
                        batch.first_id + cp.arange(len(al.reads), dtype=cp.int64))
-                has = snp.add(al, info, ids) if snp is not None else None
+                has = snp.add(al, info, ids, batch.filt) if snp is not None else None
                 rbc.add(info, ids, keep=None if want_tags else has)
         tm["stats"] += time.perf_counter() - t
         n_reads += len(al.reads)
@@ -339,6 +340,13 @@ def align_reads(
     sj = collapse(np.concatenate(sjs)) if sjs else np.zeros(0, dtype=_sj_dtype())
     # in the second stage of BySJout, STAR writes the junctions without the filters on the distance to others
     sj_out = filter_sj(sj, opt, distance=not by_sj)  # also P.sjAll, the junctions of STARsolo's SJ feature
+    write_sj(f"{out_prefix}SJ.out.tab", sj_out, gh)
+    with open(f"{out_prefix}Log.final.out", "w") as f:
+        f.write(stats.report())
+    if gc is not None:
+        gc.write(f"{out_prefix}ReadsPerGene.out.tab", int(stats.acc[22]))
+    g = None  # (the genome off the GPU: room for STARsolo's counts and the sort)
+    cp.get_default_memory_pool().free_all_blocks()
     cbub = None
     if solo is not None:  # (before the sorted BAM: its CB / UB tags come from STARsolo's counts)
         t = time.perf_counter()
@@ -354,11 +362,10 @@ def align_reads(
             if want_tags:
                 cbub = (*tags, solo.cbL, solo.umiL)
             del tags
+            solo.ub_table = None
             tm["solo_snp"] = time.perf_counter() - t
     if srt is not None:
         t = time.perf_counter()
-        del g  # room for the sort on the GPU
-        cp.get_default_memory_pool().free_all_blocks()
         with BamWriter(Path(dest("Aligned.sortedByCoord.out.bam")), level=level) as ws:
             ws.write(bam_header(gh, sam_header(gh, command_line, sorted_coord=True, rg=rgs, opt=opt)))
             srt.write(ws, cbub=cbub)
@@ -367,11 +374,6 @@ def align_reads(
         from .signal import signal_from_bam
 
         signal_from_bam(f"{out_prefix}Aligned.sortedByCoord.out.bam", str(out_prefix), opt)
-    write_sj(f"{out_prefix}SJ.out.tab", sj_out, gh)
-    with open(f"{out_prefix}Log.final.out", "w") as f:
-        f.write(stats.report())
-    if gc is not None:
-        gc.write(f"{out_prefix}ReadsPerGene.out.tab", int(stats.acc[22]))
     summary = {"reads": n_reads, "load_s": t_load, "total_s": time.perf_counter() - t0, **tm}
     if solo is not None:
         summary["solo_init"] = t_solo_init
@@ -704,11 +706,14 @@ def _two_pass_insert(g, r1, r2, opt, group_bases, out_prefix, solo_mode: bool = 
 
 def _split_mates(batch):
     """A batch of pairs (mates alternate) as the batch of the first mates and the batch of the second ones."""
+    import cupy as cp
+
     def half(k):
         return ReadBatch(
             codes=batch.codes, quals=batch.quals, offsets=batch.offsets[k::2], lengths=batch.lengths[k::2],
             names=batch.names, name_offsets=batch.name_offsets[k::2], name_lengths=batch.name_lengths[k::2],
-            first_id=batch.first_id // 2, seqs=batch.seqs, filt=batch.filt[k::2] if batch.filt is not None else None,
+            first_id=batch.first_id // 2, seqs=batch.seqs,
+            filt=cp.ascontiguousarray(batch.filt[k::2]) if batch.filt is not None else None,  # (kernels read it flat)
             read_ids=batch.read_ids, file_index=batch.file_index, file_indices=batch.file_indices)
     return half(0), half(1)
 

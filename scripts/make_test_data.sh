@@ -244,6 +244,15 @@ run_new star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}
 # no whitelist (the barcodes counted in the first feature); multimappers in the counts: all primary records, 2 at most
 run_new star2711b_cbub_nowl --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]/wl_3M.txt/None}" --soloFeatures Gene SJ GeneFull
 run_new star2711b_cbub_mult --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outSAMprimaryFlag AllBestScore --outSAMmultNmax 2
+# the UB gene of STAR 2.7.11b (every alignment, no transcriptome ban) where 2.7.2a's Gene differs
+run_new star2711b_cbub_ts --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --quantMode TranscriptomeSAM
+run_new star2711b_cbub_nowl_m1 --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]/wl_3M.txt/None}" --outSAMmultNmax 1
+# reads that failed the filter (x:Y: in the name line), one in 5, cDNA and barcode reads alike
+for f in reads_se reads_bc; do
+    awk 'NR%4==1 && (NR-1)%20==0 {sub(/:N:0:/, ":Y:0:")} {print}' $f.fq > ${f}_qc.fq
+done
+QC=("${CBUB[@]/reads_se.fq/reads_se_qc.fq}"); QC=("${QC[@]/reads_bc.fq/reads_bc_qc.fq}")
+run_new star2711b_cbub_qc --runThreadN 4 --genomeDir star2711b_chr19 "${QC[@]}"
 waitall
 awk -F'\t' -v OFS='\t' '/^#/{print; next} {n++} n%7==0{$1="19"} n%11==0{$5=$5",G"} n%13==0{$5=$5"T"} {print}' \
     chr19_se.vcf > chr19_sites.vcf
@@ -260,9 +269,13 @@ printf 'AAAAAAAAAAAAAAAA\nNOTABARCODE\n' >> snp_barcodes.txt
     -O star2711b_cbub_mult/cellsnp_mapq1 --UMItag UB --cellTAG CB --minCOUNT 2 --minMAPQ 1 > /dev/null
 "$CUBAM" cellsnp -s star2711b_cbub_nowl/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
     -O star2711b_cbub_nowl/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
+"$CUBAM" cellsnp -s star2711b_cbub_qc/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub_qc/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
 # --clipAdapterType CellRanger4 (STAR >= 2.7.9a: 5' TSO by opal, 3' polyA), with STARsolo and alone
 run_new star2711b_cr4_solo --runThreadN 4 --genomeDir star2711b_chr19 "${SOLO11[@]}" --outSAMattributes NH HI AS nM NM MD CB UB --outSAMunmapped Within --clipAdapterType CellRanger4
 run_new star2711b_cr4_q --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype BAM Unsorted --quantMode TranscriptomeSAM GeneCounts
 run_new star2711b_cr4_sam --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype SAM
+# BySJout: STAR re-reads the held reads with a '+' line, which it takes as a 43-base 5' clip
+run_new star2711b_cr4_bysj --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outFilterType BySJout --outSAMtype BAM SortedByCoordinate
 waitall
 echo "test data in $D"
