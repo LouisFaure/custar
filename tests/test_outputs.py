@@ -167,13 +167,20 @@ CBUB = {"gene": ("star2711b_cbub", []),
         "gf": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull"]),
         "gf_first": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull", "Gene"]),
         "nowl": ("star2711b_cbub_nowl", NOWL),
-        "mult": ("star2711b_cbub_mult", MULT)}
+        "mult": ("star2711b_cbub_mult", MULT),
+        # (the UB gene from every alignment, without the transcriptome ban, where 2.7.2a's Gene differs)
+        "ts": ("star2711b_cbub_ts", ["--quantMode", "TranscriptomeSAM"]),
+        "nowl_m1": ("star2711b_cbub_nowl_m1", ["--soloCBwhitelist", "None", "--outSAMmultNmax", "1"]),
+        "qc": ("star2711b_cbub_qc", [])}
 
 
-def _solo_args(gdir, wl, tmp_path):
-    return ["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), str(DATA / "reads_bc.fq"),
+def _solo_args(gdir, wl, tmp_path, reads=("reads_se.fq", "reads_bc.fq")):
+    return ["--genomeDir", str(gdir), "--readFilesIn", *(str(DATA / r) for r in reads),
             "--outFileNamePrefix", f"{tmp_path}/", "--soloType", "Droplet", "--soloCBwhitelist", str(wl),
             "--soloUMIlen", "12", "--groupBases", "3000000"]
+
+
+QC_READS = ("reads_se_qc.fq", "reads_bc_qc.fq")  # one read in 5 failed the filter (x:Y: in the name line)
 
 
 @pytest.mark.parametrize("case", list(CBUB))
@@ -184,8 +191,9 @@ def test_solo_cbub(case, tmp_path):
     from custar.cli import main
 
     ref, extra = CBUB[case]
-    gdir, wl, bam = need("star_chr19_dense", "wl_3M.txt", f"{ref}/Aligned.sortedByCoord.out.bam")
-    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
+    reads = QC_READS if case == "qc" else ("reads_se.fq", "reads_bc.fq")
+    gdir, wl, bam, *_ = need("star_chr19_dense", "wl_3M.txt", f"{ref}/Aligned.sortedByCoord.out.bam", *reads)
+    main([*_solo_args(gdir, wl, tmp_path, reads), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
           "HI", "AS", "nM", "CB", "UB", *extra])
     assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(bam)
 
@@ -198,6 +206,19 @@ def test_cr4_solo(tmp_path):
     gdir, wl, ref = need("star_chr19_dense", "wl_3M.txt", "star2711b_cr4_solo/Aligned.sortedByCoord.out.bam")
     main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
           "HI", "AS", "nM", "NM", "MD", "CB", "UB", "--outSAMunmapped", "Within", "--clipAdapterType", "CellRanger4"])
+    assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
+    assert (tmp_path / "SJ.out.tab").read_bytes() == (ref.parent / "SJ.out.tab").read_bytes()
+
+
+def test_cr4_bysj(tmp_path):
+    """--clipAdapterType CellRanger4 with --outFilterType BySJout: STAR 2.7.11b reads the held reads again from a file
+    whose '+' line it takes as their 5' clip (43 bases); the sorted BAM of STAR 2.7.11b."""
+    from custar.cli import main
+
+    gdir, ref = need("star_chr19_dense", "star2711b_cr4_bysj/Aligned.sortedByCoord.out.bam")
+    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), "--outFileNamePrefix", f"{tmp_path}/",
+          "--groupBases", "3000000", "--clipAdapterType", "CellRanger4", "--outFilterType", "BySJout",
+          "--outSAMtype", "BAM", "SortedByCoordinate"])
     assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
     assert (tmp_path / "SJ.out.tab").read_bytes() == (ref.parent / "SJ.out.tab").read_bytes()
 
@@ -265,7 +286,8 @@ SNP = {"unique": ("star2711b_cbub/cellsnp", []),
        "maf": ("star2711b_cbub/cellsnp_maf", ["--soloSNPminMAF", "0.05"]),
        "mapq0": ("star2711b_cbub/cellsnp_mapq0", ["--soloSNPminMAPQ", "0"]),
        "mult_mapq1": ("star2711b_cbub_mult/cellsnp_mapq1", [*MULT, "--soloSNPminMAPQ", "1"]),
-       "nowl": ("star2711b_cbub_nowl/cellsnp", NOWL)}
+       "nowl": ("star2711b_cbub_nowl/cellsnp", NOWL),
+       "qc": ("star2711b_cbub_qc/cellsnp", [])}
 
 
 @pytest.mark.parametrize("case", list(SNP))
@@ -277,8 +299,9 @@ def test_solo_snp(case, tmp_path):
     from custar.cli import main
 
     ref, extra = SNP[case]
+    reads = QC_READS if case == "qc" else ("reads_se.fq", "reads_bc.fq")
     gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt", ref)
-    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloSNPsites", str(sites), "--soloSNPbarcodes",
+    main([*_solo_args(gdir, wl, tmp_path, reads), "--outSAMtype", "None", "--soloSNPsites", str(sites), "--soloSNPbarcodes",
           str(bcs), "--soloSNPminCOUNT", "2", *extra])
     for f in SNP_FILES:
         assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / f).read_bytes(), f
@@ -297,6 +320,66 @@ def test_solo_snp_all_cells(tmp_path):
           "--soloSNPbarcodes", str(a / "Solo.out/SNP/cellSNP.samples.tsv")])
     for f in SNP_FILES:
         assert (a / "Solo.out/SNP" / f).read_bytes() == (b / "Solo.out/SNP" / f).read_bytes(), f
+
+
+def test_solo_snp_sites_off_contig(tmp_path):
+    """Sites past the end of their contig, or at position 0, have no reads (as in cellsnp-lite): the same files."""
+    from custar.cli import main
+
+    gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt",
+                                     "star2711b_cbub/cellsnp")
+    n = int((gdir / "chrNameLength.txt").read_text().split()[1])
+    vcf = tmp_path / "sites.vcf"
+    vcf.write_text(sites.read_text() + "".join(f"chr19\t{p}\t.\tA\tG\n" for p in (0, n + 1, n + 500, 10 * n)))
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloSNPsites", str(vcf), "--soloSNPbarcodes",
+          str(bcs), "--soloSNPminCOUNT", "2"])
+    for f in SNP_FILES:
+        assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / f).read_bytes(), f
+
+
+def test_solo_collapse_in_ranges(tmp_path, monkeypatch):
+    """When the records of a feature do not fit on the GPU, they are collapsed in ranges of barcodes: the same
+    matrices, stats and CB / UB tags (a GPU of a few records here)."""
+    import cupy as cp
+
+    from custar import solo
+    from custar.cli import main
+
+    gdir, wl, ref = need("star_chr19_dense", "wl_3M.txt", "star2711b_cbub_all/Aligned.sortedByCoord.out.bam")
+    full = solo._collapse
+    refused, done = [], []
+
+    def small_gpu(r, *a, **k):
+        if len(r) > 3000:
+            refused.append(len(r))
+            raise cp.cuda.memory.OutOfMemoryError(len(r), 0)
+        done.append(len(r))
+        return full(r, *a, **k)
+
+    monkeypatch.setattr(solo, "_collapse", small_gpu)
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
+          "HI", "AS", "nM", "CB", "UB", *CBUB["all"][1]])
+    assert refused and len(done) > 3  # (each feature in several ranges)
+    assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
+    mine = tmp_path / "Solo.out"
+    other = tmp_path / "whole"
+    monkeypatch.setattr(solo, "_collapse", full)
+    main([*_solo_args(gdir, wl, other), "--outSAMtype", "None", *CBUB["all"][1]])
+    for f in ["matrix.mtx", "matrixSJ.mtx", "matrixGeneFull.mtx", "barcodes.tsv", "Gene.stats", "SJ.stats",
+              "GeneFull.stats"]:
+        assert (mine / f).read_bytes() == (other / "Solo.out" / f).read_bytes(), f
+
+
+def test_solo_options_refused():
+    """--outSAMattributes None / Standard / All take no other attribute (STAR writes no CB / UB after them), and
+    CellRanger4 clipping takes no --clip5pNbases (STAR 2.7.11b drops those bases from the 3' end)."""
+    from custar.options import StarOptions, cr4_adapter, solo_tags
+
+    assert solo_tags(StarOptions(outSAMattributes=("NH", "CB", "UB")))
+    for first in ("None", "Standard", "All"):
+        assert not solo_tags(StarOptions(outSAMattributes=(first, "CB", "UB")))
+    with pytest.raises(ValueError, match="clip5pNbases"):
+        cr4_adapter(StarOptions(clipAdapterType="CellRanger4", clip5pNbases=(5,)))
 
 
 @pytest.mark.parametrize("case", ["se", "pe"])

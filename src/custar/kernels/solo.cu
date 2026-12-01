@@ -140,12 +140,14 @@ extern "C" __global__ void solo_barcodes(int n, const u8* seqs, const long long*
 }
 
 // The genes of each mapped read (quantAlign's readTrGenes, strand: -1 any, 0 forward, 1 reverse), as
-// quantTranscriptome finds them: ngene 0, 1 (gene) or 2 (more than one)
+// quantTranscriptome finds them: ngene 0, 1 (gene) or 2 (more than one). allLoci: every alignment, not the first
+// --outSAMmultNmax (with allow 3: the genes of STAR >= 2.7.3a's classifyAlign, for the UB tag)
 extern "C" __global__ void solo_genes(int n, const ReadRes* res, const u64* slotptr, const u8* R0, const u8* R2,
                                       const u64* roff, const u32* Lreads, const u32* rlen0, const u32* rlen1,
                                       const u64* trS, const u64* trE, const u64* trEmax, const u32* trExI,
                                       const u16* trExN, const u8* trStr, const u32* exSE, const u32* exLenCum,
-                                      const u32* trGene, u32 nTr, int allow, int strand, int* ngene, u32* gene) {
+                                      const u32* trGene, u32 nTr, int allow, int allLoci, int strand, int* ngene,
+                                      u32* gene) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     const ReadRes& r = res[t];
@@ -157,7 +159,7 @@ extern "C" __global__ void solo_genes(int n, const ReadRes* res, const u64* slot
         u64 outFilterMismatchNmaxTotal =
             min_(par.outFilterMismatchNmax, (u64)(par.outFilterMismatchNoverReadLmax * (double)(readLength[0] + readLength[1])));
         Tr aG;
-        u32 nTrOut = (u64)r.nTr < par.outSAMmultNmax ? r.nTr : (u32)par.outSAMmultNmax;
+        u32 nTrOut = allLoci || (u64)r.nTr < par.outSAMmultNmax ? r.nTr : (u32)par.outSAMmultNmax;
         for (u32 iag = 0; iag < nTrOut && ng < 2; iag++) {
             aG = ((const Tr*)slotptr[r.mult[iag].job])[r.mult[iag].slot];
             if (!(allow & 1) && (aG.nDel > 0 || aG.nIns > 0)) continue;
@@ -437,14 +439,15 @@ extern "C" __global__ void solo_sj(int n, const ReadRes* res, const u64* slotptr
 }
 
 // --soloSNPsites: the sites covered by the aligned bases of each read's BAM records (cellsnp-lite's pileup of the
-// sorted BAM): the records of bam_records (--outSAMmultNmax, --outSAMfilter), their flag (strand, secondary,
-// --outSAMflagOR/AND) and MAPQ (STAR's: by the number of loci) through cellsnp-lite's read filters (MAPQ, no
-// unmapped, secondary or QC fail, aligned length). keep: the reads with a barcode. Count pass (hoff null): hits per
+// sorted BAM): the records of bam_records (--outSAMmultNmax, --outSAMfilter), their flag (strand, secondary, QC
+// fail from filt, then --outSAMflagAND and OR as mateBAM) and MAPQ (STAR's: by the number of loci) through
+// cellsnp-lite's read filters (MAPQ, no unmapped, secondary or QC fail, aligned length). keep: the reads with a
+// barcode. Count pass (hoff null): hits per
 // read to nhit; then per hit its site (index in sites), base (4: N), and its record's sort keys: hk1 (refID << 32 |
 // pos) and hm (its index in the read's records), the order of the sorted BAM.
 extern "C" __global__ void snp_hits(int n, const ReadRes* res, const u64* slotptr, const u8* R0, const u8* R2,
-                                    const u64* roff, const u8* keep, const u64* sites, u32 nsites, u32 minMapq,
-                                    u32 minLen, long long multNmax, u32* nhit, const u64* hoff, u32* hsite,
+                                    const u64* roff, const u8* keep, const int* filt, const u64* sites, u32 nsites,
+                                    u32 minMapq, u32 minLen, long long multNmax, u32* nhit, const u64* hoff, u32* hsite,
                                     u8* hbase, u64* hk1, u32* hm) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
@@ -461,8 +464,8 @@ extern "C" __global__ void snp_hits(int n, const ReadRes* res, const u64* slotpt
             const Tr& a = ((const Tr*)slotptr[r.mult[j].job])[r.mult[j].slot];
             bool primary = par.outSAMfilter == 2 ? m == 0
                 : (r.nTr == 1) || (m == r.primary) || (par.primaryAllBest && a.maxScore == r.maxScore);
-            u32 flag = (a.Str ? 16u : 0u) | (primary ? 0u : 256u);
-            flag = (u32)((flag | (u32)par.outSAMflagOR) & (u32)par.outSAMflagAND);
+            u32 flag = (a.Str ? 16u : 0u) | (primary ? 0u : 256u) | (filt[t] ? 512u : 0u);
+            flag = (flag & (u32)par.outSAMflagAND) | (u32)par.outSAMflagOR;
             u64 len = 0;
             for (u32 ie = 0; ie < a.nExons; ie++) len += a.exL[ie];
             if ((flag & (4u | 256u | 512u)) != 0 || ((flag & 1u) && !(flag & 2u)) || len < minLen) continue;

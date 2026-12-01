@@ -52,7 +52,9 @@ them:
 - A read counts at a site when one of its aligned bases covers it. A
   deletion, an intron or a soft clip at the site does not count.
 - The read must be uniquely mapped, with at least 30 aligned bases, and
-  STARsolo must have given it a barcode in the list.
+  STARsolo must have given it a barcode in the list. Reads that failed the
+  Illumina filter (`:Y:` in the name line, flag 0x200 in the BAM) do not
+  count.
 - With `--soloSNPminMAPQ` at 3 or less, multimappers count too. STAR gives
   them a MAPQ of 3 (2 loci), 1 (3 or 4 loci) or 0 (more), and their primary
   record counts: one per read, or each of the best ones with
@@ -86,7 +88,15 @@ SortedByCoordinate` and `--soloUMIdedup 1MM_All` first.
 
 Without a whitelist (`--soloCBwhitelist None`), a read's `CB` is its own
 barcode when STARsolo counted at least one read of that barcode in the first
-feature, and `-` otherwise, as in STAR 2.7.11b.
+feature, and `-` otherwise, as in STAR 2.7.11b. STAR 2.7.11b writes broken
+tags without a whitelist when `GeneFull` comes before `Gene` in
+`--soloFeatures` (it takes the barcodes of one feature from the list of the
+other). custar writes the barcodes of the first feature.
+
+The gene of the `UB` tag is the one STAR 2.7.11b finds, from all the
+alignments of the read. With `--outSAMmultNmax` or `--quantMode
+TranscriptomeSAM`, it can differ from the gene of the `Gene` matrix, which
+follows STAR 2.7.2a.
 
 Barcodes in the list are matched as they are: a Cell Ranger `barcodes.tsv.gz`
 has a `-1` suffix that STARsolo's barcodes do not have.

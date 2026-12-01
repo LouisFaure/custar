@@ -193,6 +193,9 @@ def cr4_adapter(opt: StarOptions):
     seq = CR4_TSO if opt.clip5pAdapterSeq[0] == "-" else opt.clip5pAdapterSeq[0]
     if len(seq) > 64:
         raise ValueError("--clip5pAdapterSeq: at most 64 bases")
+    if any(int(x) > 0 for x in opt.clip5pNbases):
+        # (STAR 2.7.11b then drops the bases from the 3' end while it reports them clipped at the 5' end)
+        raise ValueError("--clipAdapterType CellRanger4: no --clip5pNbases")
     return [{"A": 0, "C": 1, "G": 2, "T": 3}.get(c, 4) for c in seq.upper()]
 
 
@@ -200,8 +203,10 @@ SOLO_TAGS = ("CB", "UB")  # STAR >= 2.7.3a: STARsolo's barcode and corrected UMI
 
 
 def solo_tags(opt: StarOptions) -> bool:
-    """--outSAMattributes asks for CB / UB (both are written, as STAR does)."""
-    return bool(set(opt.outSAMattributes) & set(SOLO_TAGS))
+    """--outSAMattributes asks for CB / UB (both are written, as STAR does). After None, Standard or All, STAR
+    reads no other attribute."""
+    a = list(opt.outSAMattributes)
+    return bool(a) and a[0] not in ("None", "Standard", "All") and bool(set(a) & set(SOLO_TAGS))
 
 
 END_TYPES = {  # alignEndsType.ext[imate][end], as bits imate*2+end

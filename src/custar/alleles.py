@@ -218,7 +218,7 @@ def _lookup_ub(t, cb, gene, umi):
 class CellSNP:
     """The (site, read) pairs of each batch, deduplicated per (site, cell, UMI), then the cellsnp-lite counts."""
 
-    def __init__(self, opt, chr_names, chr_start):
+    def __init__(self, opt, chr_names, chr_start, chr_length):
         import cupy as cp
 
         self.opt = opt
@@ -236,7 +236,9 @@ class CellSNP:
             ids[c] = index.get(c, index.get(c[3:], -1) if c.startswith("chr") else index.get("chr" + c, -1))
         rid = df["chrom"].map(ids).to_numpy(np.int64)
         pos = df["pos"].to_numpy(np.int64)
+        # a position outside its contig (a VCF of another assembly) has no reads, as in cellsnp-lite
         found = rid >= 0
+        found &= (pos >= 1) & (pos <= np.asarray(chr_length, dtype=np.int64)[np.maximum(rid, 0)])
         gcoord = np.where(found, np.asarray(chr_start, dtype=np.int64)[np.maximum(rid, 0)] + pos - 1, -1)
         key = np.where(found, (rid << 32) | (pos - 1), np.iinfo(np.int64).max)
         order = np.argsort(key, kind="stable")
@@ -248,9 +250,9 @@ class CellSNP:
         self.parts = []  # per batch: (site, k2, k1, base), deduplicated per (site, cb, umi, gene) in the batch
         self.stats = {"reads": 0, "read_sites": 0}
 
-    def add(self, al, info: dict, ids) -> np.ndarray:
-        """One batch: info from Solo.add, ids the input index of each read (cupy). Returns, per row of info, whether
-        the read has a site (numpy bool)."""
+    def add(self, al, info: dict, ids, filt=None) -> np.ndarray:
+        """One batch: info from Solo.add, ids the input index of each read (cupy), filt its QC-fail marks (cupy
+        int32, None: none). Returns, per row of info, whether the read has a site (numpy bool)."""
         import cupy as cp
 
         n = len(al.reads)
@@ -262,8 +264,9 @@ class CellSNP:
         nhit = cp.zeros(n, dtype=cp.uint32)
         grid = ((n + BLOCK - 1) // BLOCK,)
         o = self.opt
-        args = (np.int32(n), al.res, al.slots.slotptr, al.reads.R0, al.reads.R2, al.reads.roff, keep, self.d_sites,
-                np.uint32(self.n_sites), np.uint32(o.soloSNPminMAPQ), np.uint32(o.soloSNPminLEN),
+        filt = cp.zeros(n, dtype=cp.int32) if filt is None else cp.ascontiguousarray(filt, dtype=cp.int32)
+        args = (np.int32(n), al.res, al.slots.slotptr, al.reads.R0, al.reads.R2, al.reads.roff, keep, filt,
+                self.d_sites, np.uint32(self.n_sites), np.uint32(o.soloSNPminMAPQ), np.uint32(o.soloSNPminLEN),
                 np.int64(o.outSAMmultNmax), nhit)
         K.kernel("snp_hits")(grid, (BLOCK,), (*args, 0, 0, 0, 0, 0))
         total = int(nhit.sum())
