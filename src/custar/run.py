@@ -122,17 +122,19 @@ def align_reads(
         from .alleles import CellSNP, ReadBarcodes
 
         what = "--outSAMattributes CB UB" if want_tags else "--soloSNPsites"
-        if solo is None or not solo.wl_yes:
-            raise ValueError(f"{what}: needs STARsolo (--soloType Droplet) with a --soloCBwhitelist")
+        if solo is None:
+            raise ValueError(f"{what}: needs STARsolo (--soloType Droplet)")
+        if solo.ub_feature == "SJ":
+            raise ValueError(f"{what}: the first of --soloFeatures is Gene or GeneFull (its UMIs give the UB tag)")
         if opt.soloUMIdedup[0] != "1MM_All":
             raise ValueError(f"{what}: the UB tag follows --soloUMIdedup 1MM_All (the first one given)")
         if want_tags and not sorted_coord:
             raise ValueError("--outSAMattributes CB UB: only in the sorted BAM (--outSAMtype BAM SortedByCoordinate)")
         if opt.soloSNPsites != "-":
-            if opt.soloSNPminMAPQ <= 3:
-                raise ValueError("--soloSNPminMAPQ: more than 3 (unique reads; multimappers are not supported)")
+            if opt.soloSNPminMAPQ < 0 or opt.soloSNPminLEN < 0:
+                raise ValueError("--soloSNPminMAPQ, --soloSNPminLEN: 0 or more")
             snp = CellSNP(opt, g.chr_names, g.chr_start)
-        rbc = ReadBarcodes()
+        rbc = ReadBarcodes(solo, unmapped=unmapped_mode(opt) > 0)
     paired = two and solo is None
     tm = {"wait_reads": 0.0, "align": 0.0, "records": 0.0, "write": 0.0, "stats": 0.0}
     rgs = rg_lines(opt)
@@ -350,7 +352,7 @@ def align_reads(
                 if verbose:
                     print({"soloSNP": summary_snp}, file=sys.stderr)
             if want_tags:
-                cbub = (*tags, solo.wl, solo.cbL, solo.umiL)
+                cbub = (*tags, solo.cbL, solo.umiL)
             del tags
             tm["solo_snp"] = time.perf_counter() - t
     if srt is not None:

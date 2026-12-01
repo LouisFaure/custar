@@ -25,7 +25,7 @@ Options of later STAR versions (the output of STAR 2.7.11b):
   --clipAdapterType CellRanger4 [--clip5pAdapterSeq SEQ]
                         clip the 5' TSO (10x by default) and the 3' polyA tail of single reads, as Cell Ranger 4+
 
-custar extensions of STARsolo (--soloType Droplet with a whitelist):
+custar extensions of STARsolo (--soloType Droplet):
   --soloOutFormat MTX|h5ad ...
                         MTX: STAR's matrix files (default); h5ad: Solo.out/<feature>.h5ad (cells x features,
                         compressed on the GPU; needs custar[h5ad]); both together write both
@@ -35,7 +35,8 @@ custar extensions of STARsolo (--soloType Droplet with a whitelist):
                         sorted BAM, without the BAM: Solo.out/SNP/ (cellSNP.base.vcf, samples, AD/DP/OTH)
   --soloSNPbarcodes F   the cells, one barcode per line (default: every barcode with a read at a site)
   --soloSNPminCOUNT N   --soloSNPminMAF F  --soloSNPminMAPQ N  --soloSNPminLEN N
-                        cellsnp-lite's --minCOUNT (20), --minMAF (0), --minMAPQ (20), --minLEN (30)
+                        cellsnp-lite's --minCOUNT (20), --minMAF (0), --minMAPQ (20), --minLEN (30);
+                        a --soloSNPminMAPQ of 3 or less counts multimappers (their primary records)
 
 STAR's options, by the sections of STAR's parametersDefault
 ({ignored_note}):

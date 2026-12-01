@@ -241,6 +241,9 @@ CBUB=("${SOLO11[@]}" --outSAMattributes NH HI AS nM CB UB)
 run_new star2711b_cbub --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}"
 run_new star2711b_cbub_all --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures Gene SJ GeneFull --outSAMunmapped Within --outFilterType BySJout
 run_new star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull
+# no whitelist (the barcodes counted in the first feature); multimappers in the counts: all primary records, 2 at most
+run_new star2711b_cbub_nowl --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]/wl_3M.txt/None}" --soloFeatures Gene SJ GeneFull
+run_new star2711b_cbub_mult --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outSAMprimaryFlag AllBestScore --outSAMmultNmax 2
 waitall
 awk -F'\t' -v OFS='\t' '/^#/{print; next} {n++} n%7==0{$1="19"} n%11==0{$5=$5",G"} n%13==0{$5=$5"T"} {print}' \
     chr19_se.vcf > chr19_sites.vcf
@@ -251,6 +254,12 @@ printf 'AAAAAAAAAAAAAAAA\nNOTABARCODE\n' >> snp_barcodes.txt
     -O star2711b_cbub/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
 "$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
     -O star2711b_cbub/cellsnp_maf --UMItag UB --cellTAG CB --minCOUNT 2 --minMAF 0.05 > /dev/null
+"$CUBAM" cellsnp -s star2711b_cbub/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub/cellsnp_mapq0 --UMItag UB --cellTAG CB --minCOUNT 2 --minMAPQ 0 > /dev/null
+"$CUBAM" cellsnp -s star2711b_cbub_mult/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub_mult/cellsnp_mapq1 --UMItag UB --cellTAG CB --minCOUNT 2 --minMAPQ 1 > /dev/null
+"$CUBAM" cellsnp -s star2711b_cbub_nowl/Aligned.sortedByCoord.out.bam -b snp_barcodes.txt -R chr19_sites.vcf \
+    -O star2711b_cbub_nowl/cellsnp --UMItag UB --cellTAG CB --minCOUNT 2 > /dev/null
 # --clipAdapterType CellRanger4 (STAR >= 2.7.9a: 5' TSO by opal, 3' polyA), with STARsolo and alone
 run_new star2711b_cr4_solo --runThreadN 4 --genomeDir star2711b_chr19 "${SOLO11[@]}" --outSAMattributes NH HI AS nM NM MD CB UB --outSAMunmapped Within --clipAdapterType CellRanger4
 run_new star2711b_cr4_q --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outSAMtype BAM Unsorted --quantMode TranscriptomeSAM GeneCounts
