@@ -87,7 +87,15 @@ run() {
 }
 PIDS=()
 waitall() { local p; for p in "${PIDS[@]}"; do wait "$p"; done; PIDS=(); }  # (a failed run stops the script)
-run_new() { BIN=$STAR_NEW run "$@"; }  # STAR 2.7.11b
+run_new() {  # STAR 2.7.11b, on its own index (built when a run needs it, deleted at the end)
+    [ -f "$1/Log.final.out" ] && return 0
+    if [ ! -f star2711b_chr19/SA ]; then
+        mkdir -p star2711b_chr19
+        "$STAR_NEW" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star2711b_chr19 --genomeFastaFiles chr19.fa \
+            --sjdbGTFfile chr19.gtf --sjdbOverhang 100 --genomeSAindexNbases 11 --outFileNamePrefix star2711b_chr19/ > /dev/null
+    fi
+    BIN=$STAR_NEW run "$@"
+}
 run star_2pass_nogtf_pe --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
 run star_2pass_nogtf_se --runThreadN 1 --genomeDir star_chr19_nogtf --readFilesIn reads_se.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
 run star_2pass_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --twopassMode Basic --sjdbInsertSave All
@@ -99,8 +107,6 @@ run star_encode_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn rea
 run star_fastx_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype None --outReadsUnmapped Fastx --outFilterType BySJout
 run star_fastx_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype None --outReadsUnmapped Fastx
 run star_fastx_solo --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq --outSAMtype None --outReadsUnmapped Fastx --soloType Droplet --soloCBwhitelist wl_3M.txt --soloUMIlen 12
-run star_gc_pe --runThreadN 2 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype None --quantMode GeneCounts
-run star_gc_se --runThreadN 2 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype None --quantMode GeneCounts
 run star_misc_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_1.fq pe_2.fq --outSAMtype BAM Unsorted SortedByCoordinate $(cat misc_opts.txt)
 run star_misc_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM Unsorted SortedByCoordinate $(cat misc_opts.txt)
 run star_multi_pe --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pe_a_1.fq,pe_b_1.fq pe_a_2.fq,pe_b_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --outSAMattrRGline ID:lane1 SM:s , ID:lane2 SM:s --outFilterType BySJout --quantMode TranscriptomeSAM --outSAMunmapped Within
@@ -157,9 +163,9 @@ for c in pe pechim; do
 done
 run star_fusion_pechim --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pechim_1.fq pechim_2.fq --outSAMtype BAM Unsorted $F --peOverlapNbasesMin 12 --peOverlapMMp 0.1 --outSAMattrRGline ID:GRPundef
 run star_peovbam_pechim --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn pechim_1.fq pechim_2.fq --outSAMtype BAM Unsorted SortedByCoordinate --chimOutType WithinBAM SoftClip --chimSegmentMin 10 --chimJunctionOverhangMin 10 --chimScoreMin 1 --chimScoreDropMax 30 --chimScoreJunctionNonGTAG 0 --chimScoreSeparation 1 --alignSJstitchMismatchNmax 5 -1 5 5 --chimSegmentReadGapMax 3 --peOverlapNbasesMin 10
-# STARsolo features: all three, GeneFull alone (unstranded), SJ alone with BySJout
+# STARsolo features: all three (BySJout, as star2711b_cbub_all), GeneFull alone (unstranded), SJ alone with BySJout
 SOLO="--outSAMtype None --soloType Droplet --soloCBwhitelist wl_3M.txt --soloUMIlen 12"
-run star_solo_all --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq $SOLO --soloFeatures Gene SJ GeneFull --soloUMIdedup 1MM_All 1MM_Directional
+run star_solo_all --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq $SOLO --soloFeatures Gene SJ GeneFull --soloUMIdedup 1MM_All 1MM_Directional --outFilterType BySJout
 run star_solo_gf --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq $SOLO --soloFeatures GeneFull --soloStrand Unstranded
 run star_solo_sj --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq reads_bc.fq $SOLO --soloFeatures SJ --outFilterType BySJout
 # --readFilesPrefix, --outQSconversionAdd
@@ -204,7 +210,7 @@ mkdir -p star_dedup_m2
 # a genome with consensus variants (genomeGenerate)
 awk '!/^#/ && ++n <= 1500' chr19_se.vcf > chr19_consensus.tab
 mkdir -p star_chr19_cons
-[ -f star_chr19_cons/SA ] || "$STAR" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star_chr19_cons --genomeFastaFiles chr19.fa --genomeSAindexNbases 11 --genomeConsensusFile chr19_consensus.tab --outFileNamePrefix star_chr19_cons/ > /dev/null
+[ -f star_chr19_cons/SA ] || [ -f star_chr19_cons/SA.md5 ] || "$STAR" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star_chr19_cons --genomeFastaFiles chr19.fa --genomeSAindexNbases 11 --genomeConsensusFile chr19_consensus.tab --outFileNamePrefix star_chr19_cons/ > /dev/null
 # GTF lift-over with a chain file
 (cd "$ROOT" && uv run python tests/make_chain.py "$D/chr19.chain")
 mkdir -p star_liftover
@@ -232,15 +238,12 @@ run star_addseq_keepall_pe --runThreadN 1 --genomeDir star_chr19_dense --readFil
 run star_addseq_2pass_se --runThreadN 1 --genomeDir star_chr19_dense --readFilesIn reads_se.fq --outSAMtype BAM Unsorted --twopassMode Basic --sjdbInsertSave All "${X[@]}"
 # STARsolo's CB / UB tags (STAR 2.7.11b, its own index), and per-cell allele counts: cellsnp-lite's (cubam) on its
 # sorted BAM, at sites with and without the chr prefix, some multi-allelic or indels (skipped)
-mkdir -p star2711b_chr19
-[ -f star2711b_chr19/SA ] || "$STAR_NEW" --runMode genomeGenerate --runThreadN "$(nproc)" --genomeDir star2711b_chr19 --genomeFastaFiles chr19.fa \
-    --sjdbGTFfile chr19.gtf --sjdbOverhang 100 --genomeSAindexNbases 11 --outFileNamePrefix star2711b_chr19/ > /dev/null
 SOLO11=(--readFilesIn reads_se.fq reads_bc.fq --soloType CB_UMI_Simple --soloCBwhitelist wl_3M.txt --soloUMIlen 12
         --soloUMIdedup 1MM_All --outSAMtype BAM SortedByCoordinate)
 CBUB=("${SOLO11[@]}" --outSAMattributes NH HI AS nM CB UB)
 run_new star2711b_cbub --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}"
 run_new star2711b_cbub_all --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures Gene SJ GeneFull --outSAMunmapped Within --outFilterType BySJout
-run_new star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull
+run_new star2711b_cbub_gf --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --soloFeatures GeneFull --soloStrand Unstranded
 # no whitelist (the barcodes counted in the first feature); multimappers in the counts: all primary records, 2 at most
 run_new star2711b_cbub_nowl --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]/wl_3M.txt/None}" --soloFeatures Gene SJ GeneFull
 run_new star2711b_cbub_mult --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outSAMprimaryFlag AllBestScore --outSAMmultNmax 2
@@ -285,4 +288,18 @@ run_new star2711b_cr4_sam --runThreadN 1 --genomeDir star2711b_chr19 --readFiles
 # BySJout: STAR re-reads the held reads with a '+' line, which it takes as a 43-base 5' clip
 run_new star2711b_cr4_bysj --runThreadN 1 --genomeDir star2711b_chr19 --readFilesIn reads_se.fq --clipAdapterType CellRanger4 --outFilterType BySJout --outSAMtype BAM SortedByCoordinate
 waitall
-echo "test data in $D"
+# smaller test data: the STAR 2.7.11b index (the tests read its outputs only); of the oracle dumps, those the stage
+# test reads (single reads, the first ORACLE_READS); the genome files over 50 MB that are only references (the
+# genomes of two-pass and added sequences, the consensus index) as their MD5 (tests/conftest.py same_file)
+rm -rf star2711b_chr19
+ORACLE_READS=3000  # (tests/test_oracle.py)
+for f in seeds windows; do
+    [ -f oracle_se_dense/$f.tsv ] && awk -F'\t' -v n=$ORACLE_READS '$2 > n {exit} {print}' oracle_se_dense/$f.tsv \
+        > oracle_se_dense/$f.tmp && mv oracle_se_dense/$f.tmp oracle_se_dense/$f.tsv
+done
+rm -f oracle_se_dense/wtr.tsv oracle_pe_dense/wtr.tsv oracle_pe_dense/seeds.tsv oracle_pe_dense/windows.tsv
+find star_* -type f -size +50M \( -name Genome -o -name SA -o -name SAindex \) ! -path 'star_chr19_dense/*' \
+    ! -path 'star_chr19_nogtf/*' ! -path 'star_chr19_sparse2/*' | while read -r f; do
+    md5sum "$f" | cut -d' ' -f1 > "$f.md5" && rm "$f"
+done
+echo "test data in $D ($(du -sh . | cut -f1))"

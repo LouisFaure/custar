@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from bamrecords import records
-from conftest import DATA, need
+from conftest import DATA, has_ref, need, same_file
 
 CASES = {
     "se_dense": ("star_chr19_dense", ["reads_se.fq"], "oracle_se_dense"),
@@ -79,18 +79,6 @@ def test_unmapped_within(case, tmp_path):
 
 
 @pytest.mark.parametrize("case", ["se", "pe"])
-def test_gene_counts(case, tmp_path):
-    from custar.cli import main
-
-    reads = ["reads_se.fq"] if case == "se" else ["pe_1.fq", "pe_2.fq"]
-    gdir, ref = need("star_chr19_dense", f"star_gc_{case}/ReadsPerGene.out.tab")
-    main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
-          f"{tmp_path}/", "--outSAMtype", "None", "--quantMode", "GeneCounts", "--groupBases", "3000000"])
-    assert not (tmp_path / "Aligned.out.bam").exists()
-    assert (tmp_path / "ReadsPerGene.out.tab").read_text() == ref.read_text()
-
-
-@pytest.mark.parametrize("case", ["se", "pe"])
 def test_by_sj_out(case, tmp_path):
     """--outFilterType BySJout, with unmapped reads, GeneCounts and both BAM files."""
     from custar.cli import main
@@ -123,7 +111,7 @@ def test_two_pass(case, tmp_path):
           "--sjdbInsertSave", "All", "--groupBases", "3000000"])
     for f in ["_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab", "_STARgenome/sjdbInfo.txt",
               "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex", "SJ.out.tab"]:
-        assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+        assert same_file(tmp_path / f, rd / f), f
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
         assert records(tmp_path / f) == records(rd / f), f
     assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == (rd / "Log.final.out").read_text().splitlines()[5:]
@@ -143,35 +131,14 @@ def test_transcriptome_sam(case, tmp_path):
     assert (tmp_path / "ReadsPerGene.out.tab").read_text() == (ref / "ReadsPerGene.out.tab").read_text()
 
 
-def test_solo_gene(tmp_path):
-    """STARsolo: --soloType Droplet --soloFeatures Gene, 10x v3 barcodes (16 + 12)."""
-    from custar.cli import main
-
-    gdir, ref, wl = need("star_chr19_dense", "star_solo_Gene/Solo.out/matrix.mtx", "wl_3M.txt")
-    main(["--genomeDir", str(gdir), "--readFilesIn", str(DATA / "reads_se.fq"), str(DATA / "reads_bc.fq"),
-          "--outFileNamePrefix", f"{tmp_path}/", "--soloType", "Droplet", "--soloCBwhitelist", str(wl),
-          "--soloUMIlen", "12", "--soloFeatures", "Gene", "--groupBases", "3000000"])
-    r = DATA / "star_solo_Gene"
-    for f in ["Solo.out/Gene.stats", "Solo.out/genes.tsv", "Solo.out/barcodes.tsv", "Solo.out/matrix.mtx",
-              "SJ.out.tab"]:
-        assert (tmp_path / f).read_bytes() == (r / f).read_bytes(), f
-    assert records(tmp_path / "Aligned.out.bam") == records(r / "Aligned.out.bam")
-
-
 NOWL = ["--soloCBwhitelist", "None", "--soloFeatures", "Gene", "SJ", "GeneFull"]
+ALL = ["--soloFeatures", "Gene", "SJ", "GeneFull", "--outSAMunmapped", "Within", "--outFilterType", "BySJout"]
 MULT = ["--outSAMprimaryFlag", "AllBestScore", "--outSAMmultNmax", "2"]
 # (GeneFull first: its UMIs give UB, as with GeneFull alone)
-CBUB = {"gene": ("star2711b_cbub", []),
-        "all": ("star2711b_cbub_all", ["--soloFeatures", "Gene", "SJ", "GeneFull", "--outSAMunmapped", "Within",
-                                       "--outFilterType", "BySJout"]),
-        "gf": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull"]),
-        "gf_first": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull", "Gene"]),
-        "nowl": ("star2711b_cbub_nowl", NOWL),
-        "mult": ("star2711b_cbub_mult", MULT),
+CBUB = {"gf_first": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull", "Gene", "--soloStrand", "Unstranded"]),
         # (the UB gene from every alignment, without the transcriptome ban, where 2.7.2a's Gene differs)
         "ts": ("star2711b_cbub_ts", ["--quantMode", "TranscriptomeSAM"]),
         "nowl_m1": ("star2711b_cbub_nowl_m1", ["--soloCBwhitelist", "None", "--outSAMmultNmax", "1"]),
-        "qc": ("star2711b_cbub_qc", []),
         # (the qualities of the barcode reads converted too, as STAR >= 2.7.3a)
         "qs": ("star2711b_cbub_qs", ["--outQSconversionAdd", "-31"]),
         # (no read maps: the unmapped records with their tags)
@@ -190,9 +157,8 @@ READS = {"qc": QC_READS, "nomap": ("reads_nomap.fq", "reads_nomap_bc.fq")}  # (n
 
 @pytest.mark.parametrize("case", list(CBUB))
 def test_solo_cbub(case, tmp_path):
-    """--outSAMattributes CB UB (STAR >= 2.7.3a): STARsolo's barcode and corrected UMI in the sorted BAM. STAR 2.7.11b
-    writes the records of 2.7.2a with these two tags: the same bytes, unmapped reads and BySJout's held reads too,
-    without a whitelist, and multimappers."""
+    """--outSAMattributes CB UB, the cases test_solo does not cover: the UB feature listed first, the UB gene from
+    every alignment, the converted barcode qualities, no mapped read."""
     from custar.cli import main
 
     ref, extra = CBUB[case]
@@ -243,18 +209,60 @@ def test_cr4_outputs(case, tmp_path):
         for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
             assert records(tmp_path / f) == records(ref / f), f
         for f in ["ReadsPerGene.out.tab", "SJ.out.tab"]:
-            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+            assert same_file(tmp_path / f, ref / f), f
     else:
         mine = [x for x in (tmp_path / "Aligned.out.sam").read_text().splitlines() if not x.startswith("@")]
         theirs = [x for x in (ref / "Aligned.out.sam").read_text().splitlines() if not x.startswith("@")]
         assert mine == theirs
 
 
-@pytest.mark.parametrize("formats", [["MTX", "h5ad"], ["h5ad"]])
-def test_solo_h5ad(formats, tmp_path, monkeypatch):
-    """--soloOutFormat h5ad: Solo.out/<feature>.h5ad (cells with a count x features, X the first --soloUMIdedup and
-    the others as layers) holds the counts of STAR's matrices; its chunks compressed on the GPU (1 KiB here: many
-    of them) read back by anndata. With h5ad alone, no matrix.mtx."""
+SNP_FILES = ["cellSNP.base.vcf", "cellSNP.samples.tsv", "cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx",
+             "cellSNP.tag.OTH.mtx"]
+
+
+SNP = {"maf": ("star2711b_cbub/cellsnp_maf", ["--soloSNPminMAF", "0.05"]),
+       "mapq0": ("star2711b_cbub/cellsnp_mapq0", ["--soloSNPminMAPQ", "0"])}
+
+
+# One custar run checked against each reference of its options: STAR 2.7.2a (the matrices and stats of Solo.out,
+# SJ.out.tab, the unsorted BAM), STAR 2.7.11b (the sorted BAM with CB / UB) and cellsnp-lite (cubam) on that BAM.
+SOLO = {  # case: (options, STAR 2.7.2a, STAR 2.7.11b, cellsnp-lite)
+    "gene": (["--soloFeatures", "Gene"], "star_solo_Gene", "star2711b_cbub", "star2711b_cbub/cellsnp"),
+    "all": (["--soloFeatures", "Gene", "SJ", "GeneFull", "--soloUMIdedup", "1MM_All", "1MM_Directional",
+             "--outFilterType", "BySJout", "--outSAMunmapped", "Within", "--soloOutFormat", "MTX", "h5ad"],
+            "star_solo_all", "star2711b_cbub_all", None),
+    "gf": (["--soloFeatures", "GeneFull", "--soloStrand", "Unstranded", "--soloOutFormat", "h5ad"], "star_solo_gf",
+           "star2711b_cbub_gf", None),
+    "nowl": (NOWL, "star_solo_nowl", "star2711b_cbub_nowl", "star2711b_cbub_nowl/cellsnp"),
+    "mult": ([*MULT, "--soloSNPminMAPQ", "1"], None, "star2711b_cbub_mult", "star2711b_cbub_mult/cellsnp_mapq1"),
+    "qc": ([], None, "star2711b_cbub_qc", "star2711b_cbub_qc/cellsnp"),
+}
+
+
+def _values(args, name):
+    """The values of an option in a list of arguments ([] when absent)."""
+    if name not in args:
+        return []
+    out = []
+    for x in args[args.index(name) + 1 :]:
+        if x.startswith("--"):
+            break
+        out.append(x)
+    return out
+
+
+@pytest.mark.parametrize("case", list(SOLO))
+def test_solo(case, tmp_path, monkeypatch):
+    """STARsolo (--soloType Droplet, 10x v3 barcodes of 16 + 12 bases), one run per group of options:
+    - the matrices, stats, SJ.out.tab and unsorted BAM of STAR 2.7.2a: Gene, SJ and GeneFull, with BySJout and
+      several --soloUMIdedup, unstranded, without a whitelist;
+    - .h5ad matrices (--soloOutFormat h5ad, chunks of 1 KiB here: many of them): the counts of STAR's matrices, the
+      other --soloUMIdedup as layers, no .mtx with h5ad alone;
+    - the sorted BAM of STAR 2.7.11b with CB / UB (barcode and corrected UMI), unmapped reads and BySJout's held
+      reads too, without a whitelist, multimappers, reads that failed the filter;
+    - --soloSNPsites: the allele counts of cellsnp-lite (cubam) on that BAM, for a barcode list (some barcodes
+      absent) and sites with and without the chr prefix, some skipped (multi-allelic, indels); multimappers with a
+      low --soloSNPminMAPQ (their primary records: each of the best with AllBestScore, at most --outSAMmultNmax)."""
     import anndata as ad
     import numpy as np
 
@@ -262,51 +270,65 @@ def test_solo_h5ad(formats, tmp_path, monkeypatch):
     from custar.cli import main
 
     monkeypatch.setattr(h5ad, "CHUNK_BYTES", 1024)
-    gdir, wl, ref = need("star_chr19_dense", "wl_3M.txt", "star_solo_all/Solo.out")
-    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull",
-          "--soloUMIdedup", "1MM_All", "1MM_Directional", "--soloOutFormat", *formats])
+    extra, r272, r2711, rsnp = SOLO[case]
+    reads = READS.get(case, ("reads_se.fq", "reads_bc.fq"))
+    gdir, wl, sites, bcs, *_ = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt", *reads,
+                                    *[r for r in (r272, r2711, rsnp) if r])
+    args = [*_solo_args(gdir, wl, tmp_path, reads), "--outSAMtype", "BAM", "Unsorted", "SortedByCoordinate",
+            "--outSAMattributes", "NH", "HI", "AS", "nM", "CB", "UB", *extra]
+    if rsnp:
+        args += ["--soloSNPsites", str(sites), "--soloSNPbarcodes", str(bcs), "--soloSNPminCOUNT", "2"]
+    main(args)
     out = tmp_path / "Solo.out"
-    assert (out / "matrix.mtx").exists() == ("MTX" in formats)
-    index = {b: i for i, b in enumerate((ref / "barcodes.tsv").read_text().split())}
-    sj = [x.split()[:3] for x in (ref.parent / "SJ.out.tab").read_text().splitlines()]
-    for f, m in [("Gene", "matrix.mtx"), ("SJ", "matrixSJ.mtx"), ("GeneFull", "matrixGeneFull.mtx")]:
-        a = ad.read_h5ad(out / f"{f}.h5ad")
-        cells = np.array([index[b] for b in a.obs_names])
-        x, d = a.X.tocoo(), a.layers["1MM_Directional"].tocoo()
-        mine = sorted(zip((x.col + 1).tolist(), (cells[x.row] + 1).tolist(), x.data.astype(int).tolist(),
-                          d.data.astype(int).tolist(), strict=True))
-        theirs = sorted(tuple(int(v) for v in r.split()) for r in (ref / m).read_text().splitlines()[3:])
-        assert mine == theirs, f
-        if f == "SJ":
-            assert list(a.var_names) == [f"{c}:{s}-{e}" for c, s, e in sj]
-        else:
-            assert list(a.var_names) == [r.split("\t")[0] for r in (ref / "genes.tsv").read_text().splitlines()]
-
-
-SNP_FILES = ["cellSNP.base.vcf", "cellSNP.samples.tsv", "cellSNP.tag.AD.mtx", "cellSNP.tag.DP.mtx",
-             "cellSNP.tag.OTH.mtx"]
-
-
-SNP = {"unique": ("star2711b_cbub/cellsnp", []),
-       "maf": ("star2711b_cbub/cellsnp_maf", ["--soloSNPminMAF", "0.05"]),
-       "mapq0": ("star2711b_cbub/cellsnp_mapq0", ["--soloSNPminMAPQ", "0"]),
-       "mult_mapq1": ("star2711b_cbub_mult/cellsnp_mapq1", [*MULT, "--soloSNPminMAPQ", "1"]),
-       "nowl": ("star2711b_cbub_nowl/cellsnp", NOWL),
-       "qc": ("star2711b_cbub_qc/cellsnp", [])}
+    if r272:
+        ref = DATA / r272
+        formats = _values(extra, "--soloOutFormat") or ["MTX"]
+        for f in sorted(p.name for p in (ref / "Solo.out").iterdir()):
+            if f.endswith(".mtx") and "MTX" not in formats:
+                assert not (out / f).exists(), f
+            else:
+                assert same_file(out / f, ref / "Solo.out" / f), f
+        assert same_file(tmp_path / "SJ.out.tab", ref / "SJ.out.tab")
+        if (ref / "Aligned.out.bam").exists():
+            assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
+        if "h5ad" in formats:
+            index = {b: i for i, b in enumerate((ref / "Solo.out/barcodes.tsv").read_text().split())}
+            sj = [x.split()[:3] for x in (ref / "SJ.out.tab").read_text().splitlines()]
+            layers = _values(extra, "--soloUMIdedup")[1:]
+            mtx = {"Gene": "matrix.mtx", "SJ": "matrixSJ.mtx", "GeneFull": "matrixGeneFull.mtx"}
+            for f in _values(extra, "--soloFeatures"):
+                a = ad.read_h5ad(out / f"{f}.h5ad")
+                cells = np.array([index[b] for b in a.obs_names])
+                x = a.X.tocoo()
+                cols = [(x.col + 1).tolist(), (cells[x.row] + 1).tolist(), x.data.astype(int).tolist()]
+                cols += [a.layers[name].tocoo().data.astype(int).tolist() for name in layers]
+                mine = sorted(zip(*cols, strict=True))
+                theirs = sorted(tuple(int(v) for v in r.split()) for r in
+                                (ref / "Solo.out" / mtx[f]).read_text().splitlines()[3:])
+                assert mine == theirs, f
+                if f == "SJ":
+                    assert list(a.var_names) == [f"{c}:{s}-{e}" for c, s, e in sj]
+                else:
+                    g = ref / "Solo.out/genes.tsv"  # (STAR writes it with Gene only: the same annotation)
+                    genes = (g if g.exists() else DATA / "star_solo_Gene/Solo.out/genes.tsv").read_text().splitlines()
+                    assert list(a.var_names) == [r.split("\t")[0] for r in genes]
+    if r2711:
+        assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == \
+            records(DATA / r2711 / "Aligned.sortedByCoord.out.bam")
+    if rsnp:
+        for f in SNP_FILES:
+            assert same_file(out / "SNP" / f, DATA / rsnp / f), f
 
 
 @pytest.mark.parametrize("case", list(SNP))
 def test_solo_snp(case, tmp_path):
-    """--soloSNPsites: per-cell allele counts while aligning, without a BAM: the files of cellsnp-lite (cubam) on STAR
-    2.7.11b's sorted BAM with CB / UB, for a barcode list (some barcodes absent) and sites with and without the chr
-    prefix, some skipped (multi-allelic, indels). Multimappers count with a low --soloSNPminMAPQ (their primary
-    records: one, or each of the best with AllBestScore, at most --outSAMmultNmax)."""
+    """--soloSNPsites without a BAM, other filters: --soloSNPminMAF, and multimappers with --soloSNPminMAPQ 0 (their
+    primary record)."""
     from custar.cli import main
 
     ref, extra = SNP[case]
-    reads = QC_READS if case == "qc" else ("reads_se.fq", "reads_bc.fq")
     gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt", ref)
-    main([*_solo_args(gdir, wl, tmp_path, reads), "--outSAMtype", "None", "--soloSNPsites", str(sites), "--soloSNPbarcodes",
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloSNPsites", str(sites), "--soloSNPbarcodes",
           str(bcs), "--soloSNPminCOUNT", "2", *extra])
     for f in SNP_FILES:
         assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / f).read_bytes(), f
@@ -342,6 +364,7 @@ def test_solo_snp_sites_off_contig(tmp_path):
         assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / f).read_bytes(), f
 
 
+@pytest.mark.slow
 def test_solo_collapse_in_ranges(tmp_path, monkeypatch):
     """When the records of a feature do not fit on the GPU, they are collapsed in ranges of barcodes: the same
     matrices, stats and CB / UB tags (a GPU of a few records here)."""
@@ -363,18 +386,19 @@ def test_solo_collapse_in_ranges(tmp_path, monkeypatch):
 
     monkeypatch.setattr(solo, "_collapse", small_gpu)
     main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
-          "HI", "AS", "nM", "CB", "UB", *CBUB["all"][1]])
+          "HI", "AS", "nM", "CB", "UB", *ALL])
     assert refused and len(done) > 3  # (each feature in several ranges)
     assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref)
     mine = tmp_path / "Solo.out"
     other = tmp_path / "whole"
     monkeypatch.setattr(solo, "_collapse", full)
-    main([*_solo_args(gdir, wl, other), "--outSAMtype", "None", *CBUB["all"][1]])
+    main([*_solo_args(gdir, wl, other), "--outSAMtype", "None", *ALL])
     for f in ["matrix.mtx", "matrixSJ.mtx", "matrixGeneFull.mtx", "barcodes.tsv", "Gene.stats", "SJ.stats",
               "GeneFull.stats"]:
         assert (mine / f).read_bytes() == (other / "Solo.out" / f).read_bytes(), f
 
 
+@pytest.mark.slow
 def test_solo_small_gpu(tmp_path, monkeypatch):
     """A GPU that holds 2000 records at once: STARsolo's records collapsed in ranges of barcodes, the allele counts
     in ranges of sites, the CB / UB of the reads resolved in slices, the matrix rows formatted in blocks. The sorted
@@ -522,8 +546,8 @@ def test_unmapped_fastx(case, tmp_path):
           f"{tmp_path}/", "--outSAMtype", "None", "--outReadsUnmapped", "Fastx", "--groupBases", "3000000", *extra])
     for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
         assert (tmp_path / f).exists() == (ref / f).exists(), f
-        if (ref / f).exists():
-            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        if has_ref(ref / f):
+            assert same_file(tmp_path / f, ref / f), f
 
 
 @pytest.mark.parametrize("case", ["se", "pe", "encode_pe", "misc_pe", "misc_se"])
@@ -564,8 +588,8 @@ def test_read_id_number(case, tmp_path):
     for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
-        if (ref / f).exists():
-            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        if has_ref(ref / f):
+            assert same_file(tmp_path / f, ref / f), f
 
 
 CLIP = {"se": "--clip5pNbases 3 --clip3pNbases 5 --clip3pAdapterSeq AAAAAAAAAAAA --clip3pAdapterMMp 0.1 "
@@ -608,7 +632,7 @@ def test_random_order(case, tmp_path):
           f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--outMultimapperOrder", "Random", "--groupBases",
           "3000000", *extra])
     for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
-        if (ref / f).exists():
+        if has_ref(ref / f):
             assert records(tmp_path / f) == records(ref / f), f
 
 
@@ -668,7 +692,7 @@ def test_chimeric_within_bam(case, tmp_path):
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["SJ.out.tab", "ReadsPerGene.out.tab", "Chimeric.out.junction"]:
-        if (ref / f).exists():
+        if has_ref(ref / f):
             assert (tmp_path / f).read_text() == (ref / f).read_text(), f
 
 
@@ -764,17 +788,13 @@ def test_pe_overlap_within_bam(tmp_path):
         assert records(tmp_path / f) == records(ref / f), f
 
 
-@pytest.mark.parametrize("case", ["all", "gf", "sj", "Gene_SJ", "nowl", "nowl2"])
+@pytest.mark.parametrize("case", ["sj", "Gene_SJ", "nowl2"])
 def test_solo_features(case, tmp_path):
     """STARsolo's SJ and GeneFull features (matrixSJ.mtx, matrixGeneFull.mtx, their stats), alone or together."""
     from custar.cli import main
 
-    extra = {"all": ["--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull", "--soloUMIdedup", "1MM_All",
-                     "1MM_Directional"],
-             "gf": ["--outSAMtype", "None", "--soloFeatures", "GeneFull", "--soloStrand", "Unstranded"],
-             "sj": ["--outSAMtype", "None", "--soloFeatures", "SJ", "--outFilterType", "BySJout"],
+    extra = {"sj": ["--outSAMtype", "None", "--soloFeatures", "SJ", "--outFilterType", "BySJout"],
              "Gene_SJ": ["--outSAMtype", "BAM", "Unsorted", "--soloFeatures", "Gene", "SJ"],
-             "nowl": ["--outSAMtype", "None", "--soloFeatures", "Gene", "SJ", "GeneFull"],
              "nowl2": ["--outSAMtype", "None", "--soloFeatures", "GeneFull", "SJ"]}[case]
     wl = "None" if case.startswith("nowl") else str(DATA / "wl_3M.txt")
     gdir, ref = need("star_chr19_dense", f"star_solo_{case}")
@@ -799,7 +819,7 @@ def test_quality_conversion(tmp_path):
     for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["Unmapped.out.mate1", "Unmapped.out.mate2"]:
-        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / f, ref / f), f
 
 
 @pytest.mark.parametrize("case", ["gtfmap_se", "gtfmap_pe", "sjfile_se", "gtf2pass_pe"])
@@ -820,13 +840,13 @@ def test_annotations_at_mapping(case, tmp_path):
     main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
           f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--groupBases", "3000000", *extra])
     for f in ["Aligned.out.bam", "Aligned.toTranscriptome.out.bam"]:
-        if (ref / f).exists():
+        if has_ref(ref / f):
             assert records(tmp_path / f) == records(ref / f), f
     for f in ["SJ.out.tab", "ReadsPerGene.out.tab"] + [f"_STARgenome/{x}" for x in
               ["exonGeTrInfo.tab", "exonInfo.tab", "geneInfo.tab", "transcriptInfo.tab", "sjdbList.fromGTF.out.tab",
                "sjdbList.out.tab", "sjdbInfo.txt"]]:
-        if (ref / f).exists():
-            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        if has_ref(ref / f):
+            assert same_file(tmp_path / f, ref / f), f
 
 
 @pytest.mark.parametrize("case", ["se", "pe"])
@@ -876,7 +896,7 @@ def test_signal(case, tmp_path):
     names = sorted(p.name for p in ref.iterdir() if p.name.startswith("Signal"))
     assert names
     for f in names:
-        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / f, ref / f), f
 
 
 @pytest.mark.parametrize("case", ["wasp_se", "wasp_pe", "var_pe", "waspchim_pe"])
@@ -902,7 +922,7 @@ def test_variants(case, tmp_path):
     main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
           f"{tmp_path}/", "--groupBases", "3000000", *extra])
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
-        if (ref / f).exists():
+        if has_ref(ref / f):
             assert records(tmp_path / f) == records(ref / f), f
 
 
@@ -921,6 +941,7 @@ def test_remove_duplicates(case, tmp_path):
     assert records(tmp_path / "Processed.out.bam") == records(ref / "Processed.out.bam")
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case", ["nogtf", "dense", "sparse2", "cons"])
 def test_genome_generate(case, tmp_path):
     """--runMode genomeGenerate: the genome, suffix array, SAindex and annotation files of STAR, byte for byte."""
@@ -935,10 +956,10 @@ def test_genome_generate(case, tmp_path):
         args += ["--sjdbGTFfile", str(DATA / "chr19.gtf"), "--sjdbOverhang", "100", "--genomeSAsparseD",
                  "2" if case == "sparse2" else "1"]
     main(args)
-    for f in sorted(p.name for p in ref.iterdir()):
+    for f in sorted(p.name.removesuffix(".md5") for p in ref.iterdir()):
         if f in ("Log.out", "genomeParameters.txt"):
             continue
-        assert (tmp_path / "g" / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / "g" / f, ref / f), f
     mine = (tmp_path / "g" / "genomeParameters.txt").read_text().splitlines()[1:]
     theirs = (ref / "genomeParameters.txt").read_text().splitlines()[1:]
     paths = ("genomeFastaFiles", "sjdbGTFfile", "### ")  # (as given on the command line)
@@ -953,7 +974,7 @@ def test_lift_over(tmp_path):
     main(["--runMode", "liftOver", "--genomeChainFiles", str(DATA / "chr19.chain"), "--sjdbGTFfile",
           str(DATA / "chr19.gtf"), "--outFileNamePrefix", f"{tmp_path}/"])
     for f in ["GTFliftOver_1.gtf", "GTFliftOver_1.gtf.unlifted"]:
-        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / f, ref / f), f
 
 
 def _run_cli(args, stdout_path):
@@ -1032,7 +1053,7 @@ def test_two_pass_reads_n(tmp_path):
           f"{tmp_path}/", "--outSAMtype", "BAM", "Unsorted", "--twopassMode", "Basic", "--twopass1readsN", "20000",
           "--groupBases", "3000000"])
     for f in ["_STARpass1/SJ.out.tab", "SJ.out.tab"]:
-        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / f, ref / f), f
     assert records(tmp_path / "Aligned.out.bam") == records(ref / "Aligned.out.bam")
     assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == \
         (ref / "Log.final.out").read_text().splitlines()[5:]
@@ -1066,13 +1087,13 @@ def test_added_sequences(case, tmp_path):
           f"{tmp_path}/", "--groupBases", "3000000", "--genomeFastaFiles", str(DATA / "extra1.fa"),
           str(DATA / "extra2.fa"), *opts])
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam", "Aligned.toTranscriptome.out.bam"]:
-        if (ref / f).exists():
+        if has_ref(ref / f):
             assert records(tmp_path / f) == records(ref / f), f
     _same_header(header(tmp_path / "Aligned.out.bam"), header(ref / "Aligned.out.bam"))
     for f in ["SJ.out.tab", "ReadsPerGene.out.tab", "_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab",
               "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex"]:
-        if (ref / f).exists():
-            assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        if has_ref(ref / f):
+            assert same_file(tmp_path / f, ref / f), f
     assert (tmp_path / "Log.final.out").read_text().splitlines()[5:] == \
         (ref / "Log.final.out").read_text().splitlines()[5:]
 
@@ -1104,11 +1125,11 @@ def test_packed_genome(case, tmp_path):
     main(["--genomeDir", str(gdir), "--readFilesIn", *[str(DATA / r) for r in reads], "--outFileNamePrefix",
           f"{tmp_path}/", "--groupBases", "3000000", "--genomePacked", *opts])
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
-        if (rd / f).exists() and (tmp_path / f).exists():
+        if has_ref(rd / f) and (tmp_path / f).exists():
             assert records(tmp_path / f) == records(rd / f), f
     for f in ["SJ.out.tab", "Chimeric.out.junction", "_STARgenome/Genome", "_STARgenome/SA", "_STARgenome/SAindex"]:
-        if (rd / f).exists():
-            assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+        if has_ref(rd / f):
+            assert same_file(tmp_path / f, rd / f), f
 
 
 def test_two_pass_from_stdin(tmp_path):
@@ -1126,9 +1147,10 @@ def test_two_pass_from_stdin(tmp_path):
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
         assert records(tmp_path / f) == records(ref / f), f
     for f in ["_STARpass1/SJ.out.tab", "SJ.out.tab", "_STARgenome/SA"]:
-        assert (tmp_path / f).read_bytes() == (ref / f).read_bytes(), f
+        assert same_file(tmp_path / f, ref / f), f
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("gib, split", [(2, True), (6, False)])
 def test_groups_split_when_out_of_gpu_memory(gib, split, tmp_path):
     """The CuPy pool capped in a process of its own (the 4 Mb group of pairs stitches in one chunk without a cap): in
@@ -1151,6 +1173,7 @@ def test_groups_split_when_out_of_gpu_memory(gib, split, tmp_path):
         assert (tmp_path / f).read_text() == (ref / f).read_text(), f
 
 
+@pytest.mark.slow
 def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, capsys):
     """A kernel launch without room (CUDA's error, not CuPy's) splits the group too, in both passes of --twopassMode
     Basic: the same 1st pass junctions, genome and output as STAR (align_batch fails on more than 16000 mates: a
@@ -1175,11 +1198,12 @@ def test_groups_split_when_a_launch_runs_out_of_memory(tmp_path, monkeypatch, ca
     assert capsys.readouterr().err.count("did not fit in GPU memory") >= 2  # (each pass)
     for f in ["_STARpass1/SJ.out.tab", "_STARgenome/sjdbList.out.tab", "_STARgenome/Genome", "_STARgenome/SA",
               "_STARgenome/SAindex", "SJ.out.tab"]:
-        assert (tmp_path / f).read_bytes() == (rd / f).read_bytes(), f
+        assert same_file(tmp_path / f, rd / f), f
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
         assert records(tmp_path / f) == records(rd / f), f
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("case", ["pe", "se", "chimbam", "chimmult", "peov", "wasp"])
 def test_stitching_in_chunks(case, tmp_path, monkeypatch):
     """Stitching in many chunks of reads (the room for transcripts of each chunk, then packed) gives STAR's output:
@@ -1224,10 +1248,10 @@ def test_stitching_in_chunks(case, tmp_path, monkeypatch):
         return [x for x in p.read_text().splitlines() if not x.startswith("# 2.7.2a")]
 
     for f in ["Aligned.out.bam", "Aligned.sortedByCoord.out.bam"]:
-        if (rd / f).exists():
+        if has_ref(rd / f):
             assert records(tmp_path / f) == records(rd / f), f
     for f in ["SJ.out.tab", "Chimeric.out.junction", "ReadsPerGene.out.tab"]:
-        if (rd / f).exists():
+        if has_ref(rd / f):
             assert body(tmp_path / f) == body(rd / f), f
 
 

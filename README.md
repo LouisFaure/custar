@@ -140,7 +140,8 @@ uv sync --extra rapids-cu12
 scripts/build_star.sh        # STAR 2.7.2a into .ref/STAR
 tests/oracle/build.sh        # the stage oracle, .ref/STAR-oracle
 scripts/make_test_data.sh    # chr19 references, reads, STAR's outputs
-uv run pytest
+uv run pytest                # the tests against STAR (about 7 min)
+uv run pytest -m slow        # GPU memory stress and genome generation (about 2 min)
 ```
 
 custar is MIT-licensed, as STAR is. Its FASTQ reader and BGZF writer come from cubwa; they are original code

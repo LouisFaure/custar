@@ -5,7 +5,8 @@ uv sync --extra rapids-cu12
 scripts/build_star.sh        # STAR 2.7.2a into .ref/STAR
 tests/oracle/build.sh        # the stage oracle, .ref/STAR-oracle
 scripts/make_test_data.sh    # chr19 references, reads, STAR's outputs
-uv run pytest
+uv run pytest                # the tests against STAR (about 7 min)
+uv run pytest -m slow        # GPU memory stress and genome generation (about 2 min)
 ```
 
 custar takes cubam from `../cubam` (a `uv` path source), so clone both side
@@ -15,7 +16,8 @@ by side. The tests need a GPU.
 Ranger GRCm39 reference (set `REFDATA`), builds STAR indexes from it (dense,
 sparse, without genes), takes 10x reads (`GEX_R2`, `GEX_R1` for STARsolo),
 simulates pairs with `tests/simulate_pe.py`, and runs STAR on them with each
-group of options, into `tests/data`. `tests/oracle` prints STAR's
+group of options, into `tests/data` (3.5 GB). The genome files that are only references (two-pass runs,
+added sequences, the consensus index) are kept as their MD5. `tests/oracle` prints STAR's
 intermediate results read by read (see {doc}`matching`).
 
 To compare with STAR, run it with `--runThreadN 1`: with more threads it

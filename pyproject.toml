@@ -72,5 +72,6 @@ lint.select = [ "B", "E", "F", "I", "UP", "W", "BLE", "SIM" ]
 
 [tool.pytest]
 testpaths = [ "tests" ]
-addopts = [ "--import-mode=importlib" ]
+addopts = [ "--import-mode=importlib", "-m", "not slow" ]
+markers = [ "slow: GPU memory stress and genome generation (run with -m slow, or all with -m 'slow or not slow')" ]
 pythonpath = [ "tests" ]
