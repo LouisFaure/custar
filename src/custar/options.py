@@ -185,7 +185,7 @@ def cr4_adapter(opt: StarOptions):
         return None
     if opt.clipAdapterType != "CellRanger4":
         raise ValueError(f"--clipAdapterType {opt.clipAdapterType}: Hamming or CellRanger4")
-    if any(x != "-" for x in opt.clip3pAdapterSeq):
+    if len(opt.clip3pAdapterSeq) > 1 or opt.clip3pAdapterSeq[0] != "-":
         raise ValueError("--clipAdapterType CellRanger4 uses fixed sequences for 3' polyA adapters: no "
                          "--clip3pAdapterSeq")
     if len(opt.clip5pAdapterSeq) > 1 and opt.clip5pAdapterSeq[1] != "-":

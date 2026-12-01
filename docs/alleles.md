@@ -86,9 +86,9 @@ The gene is from the first feature of `--soloFeatures`, as in STAR. That
 feature must be `Gene` or `GeneFull`. The tags need `--outSAMtype BAM
 SortedByCoordinate` and `--soloUMIdedup 1MM_All` first.
 
-Without a whitelist (`--soloCBwhitelist None`), a read's `CB` is its own
-barcode when STARsolo counted at least one read of that barcode in the first
-feature, and `-` otherwise, as in STAR 2.7.11b. STAR 2.7.11b writes broken
+Without a whitelist (`--soloCBwhitelist None`), the `CB` of a read is the
+barcode of the read when STARsolo counted at least one read of that barcode
+in the first feature, and `-` otherwise, as in STAR 2.7.11b. STAR 2.7.11b writes broken
 tags without a whitelist when `GeneFull` comes before `Gene` in
 `--soloFeatures` (it takes the barcodes of one feature from the list of the
 other). custar writes the barcodes of the first feature.
@@ -96,7 +96,16 @@ other). custar writes the barcodes of the first feature.
 The gene of the `UB` tag is the one STAR 2.7.11b finds, from all the
 alignments of the read. With `--outSAMmultNmax` or `--quantMode
 TranscriptomeSAM`, it can differ from the gene of the `Gene` matrix, which
-follows STAR 2.7.2a.
+follows STAR 2.7.2a. In the same way, `--outQSconversionAdd` converts the
+qualities of the barcode reads for the tags (as STAR 2.7.11b), not for the
+matrices (as STAR 2.7.2a).
+
+The BAM records stay those of STAR 2.7.2a. One difference with STAR 2.7.11b
+reaches the allele counts: with `--outSAMfilter KeepAllAddedReferences`,
+STAR 2.7.11b sets NH and the MAPQ from the alignments left after the filter,
+and STAR 2.7.2a from all of them. A read with one alignment on the genome and
+one on an added sequence then has MAPQ 3 in custar, and does not count with
+the default `--soloSNPminMAPQ`.
 
 Barcodes in the list are matched as they are: a Cell Ranger `barcodes.tsv.gz`
 has a `-1` suffix that STARsolo's barcodes do not have.
@@ -104,12 +113,19 @@ has a `-1` suffix that STARsolo's barcodes do not have.
 ## Validation
 
 The tests compare custar with STAR 2.7.11b on mouse chr19 reads. The sorted
-BAM records are the same bytes, CB and UB included, with `--outSAMunmapped
-Within`, `--outFilterType BySJout`, each feature, no whitelist, and
-multimappers with `--outSAMprimaryFlag AllBestScore --outSAMmultNmax 2`. The
-allele counts are the same files as cubam's cellsnp-lite on STAR 2.7.11b's
-sorted BAM, for unique reads, with multimappers (MAPQ 0 and 1) and without a
-whitelist.
+BAM records are the same bytes, CB and UB included, with:
+
+- `--outSAMunmapped Within`, `--outFilterType BySJout` and each feature
+- no whitelist, also with `--outSAMmultNmax 1`
+- multimappers with `--outSAMprimaryFlag AllBestScore --outSAMmultNmax 2`
+- `--quantMode TranscriptomeSAM` and `--outQSconversionAdd`
+- reads that failed the Illumina filter, and an input where no read maps
+
+The allele counts are the same files as those of cellsnp-lite (cubam) on the
+sorted BAM of STAR 2.7.11b. The tests cover unique reads, multimappers (MAPQ
+0 and 1), no whitelist, reads that failed the filter, and sites outside
+their contig. A test runs them on a GPU that holds 2000 records at
+once: the counts go in ranges of sites and cells, with the same files.
 
 On 5 million mouse 10x reads with 2 million sites, the counts are the same
 files as cubam's on custar's sorted BAM. Counting adds a few seconds to a run

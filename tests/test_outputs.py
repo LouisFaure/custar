@@ -171,7 +171,11 @@ CBUB = {"gene": ("star2711b_cbub", []),
         # (the UB gene from every alignment, without the transcriptome ban, where 2.7.2a's Gene differs)
         "ts": ("star2711b_cbub_ts", ["--quantMode", "TranscriptomeSAM"]),
         "nowl_m1": ("star2711b_cbub_nowl_m1", ["--soloCBwhitelist", "None", "--outSAMmultNmax", "1"]),
-        "qc": ("star2711b_cbub_qc", [])}
+        "qc": ("star2711b_cbub_qc", []),
+        # (the qualities of the barcode reads converted too, as STAR >= 2.7.3a)
+        "qs": ("star2711b_cbub_qs", ["--outQSconversionAdd", "-31"]),
+        # (no read maps: the unmapped records with their tags)
+        "nomap": ("star2711b_cbub_nomap", ["--outSAMunmapped", "Within"])}
 
 
 def _solo_args(gdir, wl, tmp_path, reads=("reads_se.fq", "reads_bc.fq")):
@@ -181,6 +185,7 @@ def _solo_args(gdir, wl, tmp_path, reads=("reads_se.fq", "reads_bc.fq")):
 
 
 QC_READS = ("reads_se_qc.fq", "reads_bc_qc.fq")  # one read in 5 failed the filter (x:Y: in the name line)
+READS = {"qc": QC_READS, "nomap": ("reads_nomap.fq", "reads_nomap_bc.fq")}  # (nomap: 20 reads of N bases)
 
 
 @pytest.mark.parametrize("case", list(CBUB))
@@ -191,7 +196,7 @@ def test_solo_cbub(case, tmp_path):
     from custar.cli import main
 
     ref, extra = CBUB[case]
-    reads = QC_READS if case == "qc" else ("reads_se.fq", "reads_bc.fq")
+    reads = READS.get(case, ("reads_se.fq", "reads_bc.fq"))
     gdir, wl, bam, *_ = need("star_chr19_dense", "wl_3M.txt", f"{ref}/Aligned.sortedByCoord.out.bam", *reads)
     main([*_solo_args(gdir, wl, tmp_path, reads), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
           "HI", "AS", "nM", "CB", "UB", *extra])
@@ -370,6 +375,53 @@ def test_solo_collapse_in_ranges(tmp_path, monkeypatch):
         assert (mine / f).read_bytes() == (other / "Solo.out" / f).read_bytes(), f
 
 
+def test_solo_small_gpu(tmp_path, monkeypatch):
+    """A GPU that holds 2000 records at once: STARsolo's records collapsed in ranges of barcodes, the allele counts
+    in ranges of sites, the CB / UB of the reads resolved in slices, the matrix rows formatted in blocks. The sorted
+    BAM of STAR 2.7.11b and the files of cubam's cellsnp-lite."""
+    import cupy as cp
+
+    from custar import alleles, solo
+    from custar.cli import main
+
+    gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt",
+                                     "star2711b_cbub")
+    gpu = solo.KeyRows.gpu
+    refused = []
+
+    def small(self, lo, hi):
+        out = gpu(self, lo, hi)
+        if len(out[0]) > 2000:
+            refused.append(len(out[0]))
+            raise cp.cuda.memory.OutOfMemoryError(len(out[0]), 0)
+        return out
+
+    monkeypatch.setattr(solo.KeyRows, "gpu", small)
+    monkeypatch.setattr(alleles, "RESOLVE_SLICE", 997)
+    monkeypatch.setattr(solo, "ROWS_TEXT_CHUNK", 1000)
+    main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH",
+          "HI", "AS", "nM", "CB", "UB", "--soloSNPsites", str(sites), "--soloSNPbarcodes", str(bcs),
+          "--soloSNPminCOUNT", "2"])
+    assert refused
+    assert records(tmp_path / "Aligned.sortedByCoord.out.bam") == records(ref / "Aligned.sortedByCoord.out.bam")
+    for f in SNP_FILES:
+        assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / "cellsnp" / f).read_bytes(), f
+
+
+def test_solo_snp_barcodes_refused(tmp_path):
+    """A '-' in --soloSNPbarcodes (cellsnp-lite would count the reads without a barcode there) is refused before
+    the alignment."""
+    from custar.cli import main
+
+    gdir, wl, sites = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf")
+    bcs = tmp_path / "cells.txt"
+    bcs.write_text("AAACCCAAGAAACACT\n-\n")
+    with pytest.raises(ValueError, match="'-' is not a barcode"):
+        main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloSNPsites", str(sites),
+              "--soloSNPbarcodes", str(bcs)])
+    assert not (tmp_path / "Log.final.out").exists()
+
+
 def test_solo_options_refused():
     """--outSAMattributes None / Standard / All take no other attribute (STAR writes no CB / UB after them), and
     CellRanger4 clipping takes no --clip5pNbases (STAR 2.7.11b drops those bases from the 3' end)."""
@@ -380,6 +432,8 @@ def test_solo_options_refused():
         assert not solo_tags(StarOptions(outSAMattributes=(first, "CB", "UB")))
     with pytest.raises(ValueError, match="clip5pNbases"):
         cr4_adapter(StarOptions(clipAdapterType="CellRanger4", clip5pNbases=(5,)))
+    with pytest.raises(ValueError, match="clip3pAdapterSeq"):  # (STAR: one value at most)
+        cr4_adapter(StarOptions(clipAdapterType="CellRanger4", clip3pAdapterSeq=("-", "-")))
 
 
 @pytest.mark.parametrize("case", ["se", "pe"])

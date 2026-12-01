@@ -59,10 +59,15 @@ def align_reads(
     Path(f"{out_prefix}x").parent.mkdir(parents=True, exist_ok=True)
     if opt.outFilterType not in ("Normal", "BySJout"):
         raise ValueError("--outFilterType: Normal or BySJout")
+    from .options import cr4_adapter
+
+    cr4_adapter(opt)  # (the clipping options checked before the genome is loaded)
     by_sj = opt.outFilterType == "BySJout"
     t0 = time.perf_counter()
     sam_in = _sam_input(opt)
     two = r2 is not None or sam_in == "PE"  # two mates per read in the input
+    if cr4_adapter(opt) is not None and two and opt.soloType == "None":
+        raise ValueError("--clipAdapterType CellRanger4: single reads only")
     spool = None
     if opt.twopassMode == "Basic":  # the reads are read twice: pipes, standard input and URLs copied once first
         r1, r2, spool = _spool_inputs(r1, r2, Path(f"{out_prefix}_STARtmp"))
@@ -354,7 +359,8 @@ def align_reads(
         tm["solo_write"] = time.perf_counter() - t
         if rbc is not None:
             t = time.perf_counter()
-            tags = rbc.resolve(solo)
+            tags = rbc.resolve(solo, opt.outQSconversionAdd)
+            solo.ub_table = None
             if snp is not None:
                 summary_snp = snp.write(f"{out_prefix}{solo.out[0]}SNP", tags, solo)
                 if verbose:
@@ -362,7 +368,6 @@ def align_reads(
             if want_tags:
                 cbub = (*tags, solo.cbL, solo.umiL)
             del tags
-            solo.ub_table = None
             tm["solo_snp"] = time.perf_counter() - t
     if srt is not None:
         t = time.perf_counter()
