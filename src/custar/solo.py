@@ -90,9 +90,10 @@ class Solo:
         self.rec = {f: {"exact": [], "one": [], "multi": []} for f in self.features}
         if "GeneFull" in self.features:
             self._gene_full(Path(gdir), len(gene_ids))
-        # the feature whose UMI correction gives the UB tag (STAR >= 2.7.3a: Gene, else the first feature)
-        self.ub_feature = "Gene" if "Gene" in self.features else self.features[0]
+        # the feature whose UMI correction gives the UB tag (STAR >= 2.7.3a: the first of --soloFeatures)
+        self.ub_feature = self.features[0]
         self.ub_table = None  # set by write(): rows (cb index, gene, umi, corrected umi), sorted
+        self.ub_wl = None  # the barcodes indexed by the cb column of ub_table (the whitelist, or the UB feature's)
         self.exact_cnt = None
 
     def _gene_full(self, gdir: Path, n_ge: int) -> None:
@@ -116,9 +117,9 @@ class Solo:
     def add(self, al, batch_bc, nTr_of, allow: int) -> dict:
         """One batch: batch_bc holds the barcode reads (one per read of al). Returns the barcode of each read STARsolo
         saw (``rows``, the rows of al): ``match`` (-1 none, 0 exact, 1 one 1MM match, more: several), ``cb`` (the
-        whitelist index for 0 and 1), ``umi``, ``gene`` (the read's gene in the UB feature when it counts there, else
-        -1), and for the reads with several matches (``mm``, their positions in rows) the candidates ``mcb`` and
-        their base qualities ``mq``."""
+        whitelist index for 0 and 1, the barcode itself without a whitelist), ``umi``, ``gene`` (the read's gene in
+        the UB feature when it counts there, else -1), ``mapped``, and for the reads with several matches (``mm``,
+        their positions in rows) the candidates ``mcb`` and their base qualities ``mq``."""
         import cupy as cp
 
         n = len(al.reads)
@@ -221,7 +222,7 @@ class Solo:
                 rec["multi"].append((f1[mr], f2[mr], umi[rd[mr]].astype(np.int64), mcb_h[pos], mq_h[pos],
                                      match[rd[mr]].astype(np.int64)))
         return {"rows": rows, "match": match, "cb": cb, "umi": umi, "gene": ub_gene, "mm": mm_rows, "mcb": mcb_h,
-                "mq": mq_h}
+                "mq": mq_h, "mapped": (ut[rows] == -1).get()}
 
     def write(self, out_prefix: str, sj=None, g=None) -> None:
         """sj: the junctions of SJ.out.tab (start, gap), for --soloFeatures SJ; g: the genome (their chromosomes in
@@ -244,67 +245,77 @@ class Solo:
         _write_barcodes(f"{out_prefix}{self.out[0]}{self.out[2]}", wl, self.cbL)
 
     def _write_feature(self, f: str, out_prefix: str, exact_cnt, sj) -> np.ndarray:
-        """One feature's matrix and stats; returns its barcodes (the whitelist, or the recorded ones without)."""
+        """One feature's matrix and stats; returns its barcodes (the whitelist, or the recorded ones without). The
+        records go to the GPU once, sorted and collapsed there."""
+        import cupy as cp
+
         feat = self.feat[f]
         rec = self.rec[f]
         if f == "SJ":
             keys = (np.asarray(sj["start"], dtype=np.int64) << 32) | np.asarray(sj["gap"], dtype=np.int64)
             order = np.argsort(keys, kind="stable")
-            sk = keys[order]
+            sk, so = cp.asarray(keys[order]), cp.asarray(order.astype(np.int64))
 
             def resolve(f1, f2):  # binarySearch2 in P.sjAll: the junction's line in SJ.out.tab, or -1
-                k = (np.asarray(f1, dtype=np.int64) << 32) | np.asarray(f2, dtype=np.int64)
-                i = np.searchsorted(sk, k)
-                ok = (i < sk.size) & (sk[np.minimum(i, max(sk.size - 1, 0))] == k) if sk.size else \
-                    np.zeros(k.size, bool)
-                out = np.full(k.size, -1, dtype=np.int64)
-                out[ok] = order[i[ok]]
-                return out
+                k = (cp.asarray(f1, dtype=cp.int64) << 32) | cp.asarray(f2, dtype=cp.int64)
+                if not sk.size:
+                    return cp.full(k.size, -1, dtype=cp.int64)
+                i = cp.minimum(cp.searchsorted(sk, k), sk.size - 1)
+                return cp.where(sk[i] == k, so[i], -1)
             n_feat = int(len(sj))
         else:
             def resolve(f1, f2):
-                return np.asarray(f1, dtype=np.int64)
+                return cp.asarray(f1, dtype=cp.int64)
             n_feat = len(self.gene_ids)
 
-        def stack(lst):
-            a = np.concatenate(lst) if lst else np.zeros((0, 4), np.int64)
-            if not a.size:
-                return np.zeros((0, 3), np.int64)
-            return np.stack([a[:, 0], resolve(a[:, 1], a[:, 2]), a[:, 3]], axis=1)
+        def stack(lst):  # the (cb, f1, f2, umi) records of a batch list -> (cb, feature, umi) on the GPU
+            n = sum(len(x) for x in lst)
+            a = cp.empty((n, 4), dtype=cp.int64)
+            o = 0
+            for x in lst:
+                a[o : o + len(x)] = cp.asarray(x)
+                o += len(x)
+            lst.clear()
+            return cp.stack([a[:, 0], resolve(a[:, 1], a[:, 2]), a[:, 3]], axis=1)
 
         ex = stack(rec["exact"])
         wl = self.wl
         if not self.wl_yes:
             # no whitelist (SoloFeature::processRecords): the barcodes of this feature's records, sorted
-            wl = np.unique(ex[:, 0].astype(np.uint64))
-            ex[:, 0] = np.searchsorted(wl, ex[:, 0].astype(np.uint64))
+            d_wl = cp.unique(ex[:, 0])
+            ex[:, 0] = cp.searchsorted(d_wl, ex[:, 0])
+            wl = d_wl.get().astype(np.uint64)
         ex = ex[ex[:, 1] >= 0]
         recs = [ex]
         feat[6] += len(ex)  # nExactMatch
         one = stack(rec["one"])
-        good = exact_cnt[one[:, 0]] > 0 if one.size else np.zeros(0, bool)
+        good = cp.asarray(exact_cnt)[one[:, 0]] > 0 if one.size else cp.zeros(0, cp.bool_)
         feat[5] += int((~good).sum())  # nNoExactMatch
         one = one[good]
         recs.append(one[one[:, 1] >= 0])
+        del ex, one, good
         # several 1MM matches: the one whose posterior passes cbMinP (float arithmetic as STAR)
         if rec["multi"]:
             f1, f2, u, cbs, qs, nm = (np.concatenate(x) for x in zip(*rec["multi"], strict=True))
-            fe = resolve(f1, f2)
+            rec["multi"] = []
+            fe = resolve(f1, f2).get()
             k = fe >= 0  # (records of an unknown junction are skipped)
             fe, u, cbs, qs, nm = fe[k], u[k], cbs[k], qs[k].astype(np.int64), nm[k]
             best, accept = resolve_multi(cbs, qs, nm, exact_cnt)
             feat[4] += int((~accept).sum())  # nTooMany
-            recs.append(np.stack([best[accept], fe[accept], u[accept]], axis=1))
-        allr = np.concatenate(recs)
+            recs.append(cp.asarray(np.stack([best[accept], fe[accept], u[accept]], axis=1)))
+        allr = cp.concatenate(recs)
+        del recs
         feat[7] += len(allr)  # nMatch
-        order = np.lexsort((allr[:, 2], allr[:, 1], allr[:, 0]))
-        allr = allr[order]
-        if f == self.ub_feature and f != "SJ" and self.wl_yes:
+        allr = allr[cp.lexsort(cp.stack([allr[:, 2], allr[:, 1], allr[:, 0]]))]
+        if f == self.ub_feature and f != "SJ":
             entries, self.ub_table = _collapse(allr, self.umiL, correct=True)
+            self.ub_wl = wl  # (without a whitelist, the table's cells index this feature's barcodes)
         else:
             entries = _collapse(allr, self.umiL)  # (cb, feature, n0, n1, n2)
+        del allr
         feat[9] += int(entries[:, 3].sum()) if entries.size else 0
-        feat[8] += int(np.unique(entries[:, 0]).size) if entries.size else 0
+        feat[8] += int(cp.unique(entries[:, 0]).size) if entries.size else 0
         with open(f"{out_prefix}{self.out[0]}{f}.stats", "w") as fh:
             fh.write(f"{'Barcodes:' + chr(10):>50}")
             for name, v in zip(BAR_STATS, self.bar_stats.get(), strict=True):
@@ -319,12 +330,12 @@ class Solo:
                 if len(entries):
                     cols = [entries[:, 1] + 1, entries[:, 0] + 1] + [entries[:, 2 + c] for c in self.dedup]
                     fh.flush()
-                    fh.buffer.write(_rows_text(cols))
+                    fh.buffer.write(rows_text(cols, " "))
         if "h5ad" in self.formats:
             self._write_h5ad(f, out_prefix, entries, wl, n_feat, sj)
         return wl
 
-    def _write_h5ad(self, f: str, out_prefix: str, entries: np.ndarray, wl: np.ndarray, n_feat: int, sj) -> None:
+    def _write_h5ad(self, f: str, out_prefix: str, entries, wl: np.ndarray, n_feat: int, sj) -> None:
         """Solo.out/<feature>.h5ad: cells (the barcodes with a count) x features, X the counts of the first
         --soloUMIdedup, the others as layers (custar.h5ad)."""
         import cupy as cp
@@ -333,8 +344,11 @@ class Solo:
         from .h5ad import write_h5ad
 
         cb = entries[:, 0]  # (sorted by barcode, then feature)
-        cells, start = np.unique(cb, return_index=True)
-        indptr = np.append(start, len(entries)).astype(np.int64)
+        new = cp.ones(len(entries), dtype=cp.bool_)
+        new[1:] = cb[1:] != cb[:-1]
+        start = cp.flatnonzero(new)
+        cells = cb[start].get()
+        indptr = np.append(start.get(), len(entries)).astype(np.int64)
         obs = pd.DataFrame(index=pd.Index(decode(wl[cells], self.cbL), name="barcode"))
         if f == "SJ":
             g = self._g
@@ -354,11 +368,11 @@ class Solo:
                                                                                 strict=True)],
                                 "feature_types": "Gene Expression"},
                                index=pd.Index(list(self.gene_ids), name="gene_ids"))
-        values = {name: cp.asarray(entries[:, 2 + c].astype(np.float32))
+        values = {name: entries[:, 2 + c].astype(cp.float32)
                   for name, c in zip(self.dedup_names, self.dedup, strict=True)}
         uns = {"custar": {"feature": f, "soloUMIdedup": self.dedup_names}}
-        write_h5ad(f"{out_prefix}{self.out[0]}{f}.h5ad", indptr, cp.asarray(entries[:, 1].astype(np.int32)), values,
-                   obs, var, uns)
+        write_h5ad(f"{out_prefix}{self.out[0]}{f}.h5ad", indptr, entries[:, 1].astype(cp.int32), values, obs, var,
+                   uns)
 
 
 _POW10 = np.array([math.pow(10.0, -q / 10.0) for q in range(34)])  # std::pow(10.0, -qin/10.0), qin 0..33
@@ -387,27 +401,29 @@ def resolve_multi(cbs, qs, nm, exact_cnt):
     return best, accept
 
 
-def _rows_text(cols) -> bytes:
-    """Rows of non-negative integers as text, separated by spaces (np.savetxt with %d, vectorised)."""
-    cols = [np.asarray(c, dtype=np.int64) for c in cols]
-    n = cols[0].size
+def rows_text(cols, sep: str) -> bytes:
+    """Rows of non-negative integers (cupy arrays) as text, columns separated by sep (np.savetxt with %d), formatted
+    on the GPU."""
+    import cupy as cp
+
+    cols = [cp.asarray(c).astype(cp.int64) for c in cols]
+    n = int(cols[0].size)
     nds = []
     for c in cols:
-        nd = np.ones(n, dtype=np.int64)
+        nd = cp.ones(n, dtype=cp.int64)
         for k in range(1, 19):
             nd += c >= 10**k
         nds.append(nd)
     line = sum(nds) + len(cols)
-    start = np.cumsum(line) - line
-    buf = np.empty(int(line.sum()), dtype=np.uint8)
-    pos = start.copy()
+    pos = cp.cumsum(line) - line
+    buf = cp.empty(int(line.sum()), dtype=cp.uint8)
     for i, (c, nd) in enumerate(zip(cols, nds, strict=True)):
         for k in range(int(nd.max())):
-            sel = k < nd
-            buf[(pos + k)[sel]] = (48 + (c[sel] // 10 ** (nd[sel] - 1 - k)) % 10).astype(np.uint8)
-        buf[pos + nd] = ord("\n") if i == len(cols) - 1 else ord(" ")
+            sel = cp.flatnonzero(k < nd)
+            buf[pos[sel] + k] = (48 + (c[sel] // 10 ** (nd[sel] - 1 - k)) % 10).astype(cp.uint8)
+        buf[pos + nd] = ord("\n") if i == len(cols) - 1 else ord(sep)
         pos = pos + nd + 1
-    return buf.tobytes()
+    return buf.get().tobytes()
 
 
 def decode(values: np.ndarray, L: int) -> list[str]:
@@ -432,52 +448,52 @@ def _write_barcodes(path, wl: np.ndarray, L: int) -> None:
     Path(path).write_bytes(lines.tobytes())
 
 
-def _collapse(r: np.ndarray, umiL: int, correct: bool = False):
-    """SoloFeature::collapseUMI over records sorted by (cb, gene, umi): per (cb, gene), the distinct UMIs (n0), the
-    UMIs merged within 1 mismatch with the graph of colors (1MM_All, n1) and the directional count (n2), one thread
-    per group on the GPU (kernels/solo.cu).
+def _collapse(r, umiL: int, correct: bool = False):
+    """SoloFeature::collapseUMI over records sorted by (cb, gene, umi) (cupy, n x 3): per (cb, gene), the distinct
+    UMIs (n0), the UMIs merged within 1 mismatch with the graph of colors (1MM_All, n1) and the directional count
+    (n2), one thread per group (kernels/solo.cu). Returns the rows (cb, gene, n0, n1, n2) on the GPU.
 
     With ``correct``, also the table of the UB tag (STAR >= 2.7.3a): per distinct (cb, gene, umi), sorted, the UMI of
-    its 1MM_All component with the most reads, as rows (cb, gene, umi, corrected umi)."""
+    its 1MM_All component with the most reads, as rows (cb, gene, umi, corrected umi), on the host."""
     import cupy as cp
 
     if not len(r):
-        e = np.zeros((0, 5), np.int64)
+        e = cp.zeros((0, 5), cp.int64)
         return (e, np.zeros((0, 4), np.int64)) if correct else e
-    key_new = np.ones(len(r), dtype=bool)
+    n = len(r)
+    key_new = cp.ones(n, dtype=cp.bool_)
     key_new[1:] = (r[1:, 0] != r[:-1, 0]) | (r[1:, 1] != r[:-1, 1])
-    gstart = np.flatnonzero(key_new)
+    gstart = cp.flatnonzero(key_new)
     u_new = key_new.copy()
     u_new[1:] |= r[1:, 2] != r[:-1, 2]
-    us = np.flatnonzero(u_new)
-    ucount = np.diff(np.append(us, len(r)))
-    group_of_u = np.searchsorted(gstart, us, side="right") - 1
-    n0 = np.bincount(group_of_u, minlength=len(gstart))
-    ustart = np.searchsorted(group_of_u, np.arange(len(gstart)))
-    arr = np.empty((len(us), 3), dtype=np.uint32)
-    arr[:, 0] = r[us, 2]
-    arr[:, 1] = ucount
+    del key_new
+    us = cp.flatnonzero(u_new)
+    del u_new
+    ucount = cp.diff(cp.append(us, n))
+    group_of_u = cp.searchsorted(gstart, us, side="right") - 1
+    ng, nu = int(gstart.size), int(us.size)
+    n0 = cp.bincount(group_of_u, minlength=ng)
+    ustart = cp.searchsorted(group_of_u, cp.arange(ng))
+    arr = cp.empty((nu, 3), dtype=cp.uint32)
+    arr[:, 0] = r[us, 2].astype(cp.uint32)
+    arr[:, 1] = ucount.astype(cp.uint32)
     arr[:, 2] = 0xFFFFFFFF
-    d_arr = cp.asarray(arr.reshape(-1))
-    d_uf = cp.empty(len(us), dtype=cp.uint32)
-    n1 = cp.empty(len(gstart), dtype=cp.uint32)
-    n2 = cp.empty(len(gstart), dtype=cp.uint32)
-    ng = len(gstart)
-    nu = len(us)
+    del ucount
+    d_uf = cp.empty(nu, dtype=cp.uint32)
+    n1 = cp.empty(ng, dtype=cp.uint32)
+    n2 = cp.empty(ng, dtype=cp.uint32)
     corr = (cp.empty(nu, dtype=cp.uint32), cp.empty(nu, dtype=cp.uint32), cp.empty(nu, dtype=cp.uint32),
             cp.empty(nu, dtype=cp.uint32)) if correct else (0, 0, 0, 0)
     K.kernel("solo_collapse")(((ng + 127) // 128,), (128,),
-                              (np.uint64(ng), cp.asarray(ustart.astype(np.uint64)), cp.asarray(n0.astype(np.uint32)),
-                               d_arr, d_uf, np.uint32(umiL), n1, n2, *corr))
-    out = np.zeros((ng, 5), dtype=np.int64)
-    out[:, 0] = r[gstart, 0]
-    out[:, 1] = r[gstart, 1]
-    out[:, 2] = n0
-    out[:, 3] = n1.get()
-    out[:, 4] = n2.get()
+                              (np.uint64(ng), ustart.astype(cp.uint64), n0.astype(cp.uint32), arr.reshape(-1), d_uf,
+                               np.uint32(umiL), n1, n2, *corr))
+    del arr, d_uf
+    out = cp.stack([r[gstart, 0], r[gstart, 1], n0.astype(cp.int64), n1.astype(cp.int64), n2.astype(cp.int64)],
+                   axis=1)
     if not correct:
         return out
     # per distinct (cb, feature, umi): the corrected UMI, rows in the order of r's distinct UMIs
-    u, c = corr[0].get(), corr[1].get()
-    order = np.lexsort((u, group_of_u))
-    return out, np.stack([r[us, 0], r[us, 1], u[order].astype(np.int64), c[order].astype(np.int64)], axis=1)
+    u, c = corr[0], corr[1]
+    order = cp.lexsort(cp.stack([u, group_of_u.astype(cp.uint32)]))
+    table = cp.stack([r[us, 0], r[us, 1], u[order].astype(cp.int64), c[order].astype(cp.int64)], axis=1)
+    return out, table.get()

@@ -436,45 +436,57 @@ extern "C" __global__ void solo_sj(int n, const ReadRes* res, const u64* slotptr
     annot[t] = an ? 1 : 0;
 }
 
-// --soloSNPsites (custar): the sites (sorted genome coordinates) covered by the aligned bases of each read that
-// cellsnp-lite would count in the sorted BAM: unique (MAPQ outSAMmapqUnique >= minMapq), its flag (with
-// --outSAMflagOR/AND) without unmapped, secondary, QC fail, nor paired without proper pair, at least minLen aligned
-// bases. With hoff null: the number of sites per read in nhit, and the read's coordinate sort key (refID << 32 |
-// pos) in k1; else the site index and the read's base there (0-3, 4 for any other) from hoff[t].
+// --soloSNPsites: the sites covered by the aligned bases of each read's BAM records (cellsnp-lite's pileup of the
+// sorted BAM): the records of bam_records (--outSAMmultNmax, --outSAMfilter), their flag (strand, secondary,
+// --outSAMflagOR/AND) and MAPQ (STAR's: by the number of loci) through cellsnp-lite's read filters (MAPQ, no
+// unmapped, secondary or QC fail, aligned length). keep: the reads with a barcode. Count pass (hoff null): hits per
+// read to nhit; then per hit its site (index in sites), base (4: N), and its record's sort keys: hk1 (refID << 32 |
+// pos) and hm (its index in the read's records), the order of the sorted BAM.
 extern "C" __global__ void snp_hits(int n, const ReadRes* res, const u64* slotptr, const u8* R0, const u8* R2,
                                     const u64* roff, const u8* keep, const u64* sites, u32 nsites, u32 minMapq,
-                                    u32 minLen, u32* nhit, u64* k1, const u64* hoff, u32* hsite, u8* hbase) {
+                                    u32 minLen, long long multNmax, u32* nhit, const u64* hoff, u32* hsite,
+                                    u8* hbase, u64* hk1, u32* hm) {
     int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     const ReadRes& r = res[t];
     u32 c = 0;
-    if (keep[t] && r.unmapType == -1 && r.nTr == 1 && par.outSAMmapqUnique >= minMapq && nsites > 0) {
-        const Tr& a = ((const Tr*)slotptr[r.mult[0].job])[r.mult[0].slot];
-        u32 flag = (u32)(((a.Str ? 16u : 0u) | (u32)par.outSAMflagOR) & (u32)par.outSAMflagAND);
-        u64 len = 0;
-        for (u32 ie = 0; ie < a.nExons; ie++) len += a.exL[ie];
-        bool ok = (flag & (4u | 256u | 512u)) == 0 && !((flag & 1u) && !(flag & 2u)) && len >= minLen;
-        if (ok) {
+    u32 mapq = r.nTr >= 5 ? 0u : r.nTr >= 3 ? 1u : r.nTr == 2 ? 3u : (u32)par.outSAMmapqUnique;
+    if (keep[t] && r.unmapType == -1 && mapq >= minMapq && nsites > 0) {
+        u32 nout = r.nTr;
+        if (multNmax >= 0 && (long long)nout > multNmax) nout = (u32)multNmax;
+        u64 o = hoff ? hoff[t] : 0;
+        for (u32 m = 0; m < nout; m++) {
+            int j = sam_filter_pick(r, slotptr, m);
+            if (j < 0) continue;
+            const Tr& a = ((const Tr*)slotptr[r.mult[j].job])[r.mult[j].slot];
+            bool primary = par.outSAMfilter == 2 ? m == 0
+                : (r.nTr == 1) || (m == r.primary) || (par.primaryAllBest && a.maxScore == r.maxScore);
+            u32 flag = (a.Str ? 16u : 0u) | (primary ? 0u : 256u);
+            flag = (u32)((flag | (u32)par.outSAMflagOR) & (u32)par.outSAMflagAND);
+            u64 len = 0;
+            for (u32 ie = 0; ie < a.nExons; ie++) len += a.exL[ie];
+            if ((flag & (4u | 256u | 512u)) != 0 || ((flag & 1u) && !(flag & 2u)) || len < minLen) continue;
             const u8* R = (a.roStr == 0 ? R0 : R2) + roff[t];
-            u64 o = hoff ? hoff[t] : 0;
+            u64 key = ((u64)a.Chr << 32) | (u32)(a.exG[0] - gen.chrStart[a.Chr]);
             for (u32 ie = 0; ie < a.nExons; ie++) {
                 u64 g0 = a.exG[ie], g1 = a.exG[ie] + a.exL[ie];
                 u32 lo = 0, hi = nsites;  // the first site >= g0
                 while (lo < hi) {
-                    u32 m = (lo + hi) / 2;
-                    if (sites[m] < g0) lo = m + 1;
-                    else hi = m;
+                    u32 mid = (lo + hi) / 2;
+                    if (sites[mid] < g0) lo = mid + 1;
+                    else hi = mid;
                 }
                 for (u32 i = lo; i < nsites && sites[i] < g1; i++) {
                     if (hoff) {
                         u8 b = R[a.exR[ie] + (sites[i] - g0)];
                         hsite[o + c] = i;
                         hbase[o + c] = b > 3 ? 4 : b;
+                        hk1[o + c] = key;
+                        hm[o + c] = m;
                     }
                     c++;
                 }
             }
-            if (!hoff) k1[t] = ((u64)a.Chr << 32) | (u32)(a.exG[0] - gen.chrStart[a.Chr]);
         }
     }
     if (!hoff) nhit[t] = c;

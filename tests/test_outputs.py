@@ -158,10 +158,16 @@ def test_solo_gene(tmp_path):
     assert records(tmp_path / "Aligned.out.bam") == records(r / "Aligned.out.bam")
 
 
+NOWL = ["--soloCBwhitelist", "None", "--soloFeatures", "Gene", "SJ", "GeneFull"]
+MULT = ["--outSAMprimaryFlag", "AllBestScore", "--outSAMmultNmax", "2"]
+# (GeneFull first: its UMIs give UB, as with GeneFull alone)
 CBUB = {"gene": ("star2711b_cbub", []),
         "all": ("star2711b_cbub_all", ["--soloFeatures", "Gene", "SJ", "GeneFull", "--outSAMunmapped", "Within",
                                        "--outFilterType", "BySJout"]),
-        "gf": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull"])}
+        "gf": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull"]),
+        "gf_first": ("star2711b_cbub_gf", ["--soloFeatures", "GeneFull", "Gene"]),
+        "nowl": ("star2711b_cbub_nowl", NOWL),
+        "mult": ("star2711b_cbub_mult", MULT)}
 
 
 def _solo_args(gdir, wl, tmp_path):
@@ -173,7 +179,8 @@ def _solo_args(gdir, wl, tmp_path):
 @pytest.mark.parametrize("case", list(CBUB))
 def test_solo_cbub(case, tmp_path):
     """--outSAMattributes CB UB (STAR >= 2.7.3a): STARsolo's barcode and corrected UMI in the sorted BAM. STAR 2.7.11b
-    writes the records of 2.7.2a with these two tags: the same bytes, unmapped reads and BySJout's held reads too."""
+    writes the records of 2.7.2a with these two tags: the same bytes, unmapped reads and BySJout's held reads too,
+    without a whitelist, and multimappers."""
     from custar.cli import main
 
     ref, extra = CBUB[case]
@@ -254,18 +261,25 @@ SNP_FILES = ["cellSNP.base.vcf", "cellSNP.samples.tsv", "cellSNP.tag.AD.mtx", "c
              "cellSNP.tag.OTH.mtx"]
 
 
-@pytest.mark.parametrize("case", ["cellsnp", "cellsnp_maf"])
+SNP = {"unique": ("star2711b_cbub/cellsnp", []),
+       "maf": ("star2711b_cbub/cellsnp_maf", ["--soloSNPminMAF", "0.05"]),
+       "mapq0": ("star2711b_cbub/cellsnp_mapq0", ["--soloSNPminMAPQ", "0"]),
+       "mult_mapq1": ("star2711b_cbub_mult/cellsnp_mapq1", [*MULT, "--soloSNPminMAPQ", "1"]),
+       "nowl": ("star2711b_cbub_nowl/cellsnp", NOWL)}
+
+
+@pytest.mark.parametrize("case", list(SNP))
 def test_solo_snp(case, tmp_path):
     """--soloSNPsites: per-cell allele counts while aligning, without a BAM: the files of cellsnp-lite (cubam) on STAR
     2.7.11b's sorted BAM with CB / UB, for a barcode list (some barcodes absent) and sites with and without the chr
-    prefix, some skipped (multi-allelic, indels)."""
+    prefix, some skipped (multi-allelic, indels). Multimappers count with a low --soloSNPminMAPQ (their primary
+    records: one, or each of the best with AllBestScore, at most --outSAMmultNmax)."""
     from custar.cli import main
 
-    gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt",
-                                     f"star2711b_cbub/{case}")
-    maf = ["--soloSNPminMAF", "0.05"] if case == "cellsnp_maf" else []
+    ref, extra = SNP[case]
+    gdir, wl, sites, bcs, ref = need("star_chr19_dense", "wl_3M.txt", "chr19_sites.vcf", "snp_barcodes.txt", ref)
     main([*_solo_args(gdir, wl, tmp_path), "--outSAMtype", "None", "--soloSNPsites", str(sites), "--soloSNPbarcodes",
-          str(bcs), "--soloSNPminCOUNT", "2", *maf])
+          str(bcs), "--soloSNPminCOUNT", "2", *extra])
     for f in SNP_FILES:
         assert (tmp_path / "Solo.out/SNP" / f).read_bytes() == (ref / f).read_bytes(), f
 

@@ -25,7 +25,7 @@ These options are custar's own. STAR has none of them.
 | `--soloSNPsites` | The sites: a VCF, plain or gzipped. Only the chromosome, position, REF and ALT are read. |
 | `--soloSNPbarcodes` | The cells, one barcode per line, in the order of the output. Without it, every barcode with a counted read at a site, sorted. |
 | `--soloSNPminCOUNT`, `--soloSNPminMAF` | A site is kept when its total count is at least this (20 by default) and its minor allele is at least this fraction of it (0). |
-| `--soloSNPminMAPQ`, `--soloSNPminLEN` | Reads with at least this MAPQ (20: STAR's unique reads) and this many aligned bases (30). |
+| `--soloSNPminMAPQ`, `--soloSNPminLEN` | Reads with at least this MAPQ (20: STAR's unique reads) and this many aligned bases (30). With 3 or less, multimappers count too. |
 
 For 10x data, add `--clipAdapterType CellRanger4`. It clips the template
 switch oligo at the 5' end of the cDNA reads and the polyA tail at the 3'
@@ -53,8 +53,12 @@ them:
   deletion, an intron or a soft clip at the site does not count.
 - The read must be uniquely mapped, with at least 30 aligned bases, and
   STARsolo must have given it a barcode in the list.
-- Each (site, cell, UMI) counts once: the base of the first read of that UMI
-  in the sorted BAM.
+- With `--soloSNPminMAPQ` at 3 or less, multimappers count too. STAR gives
+  them a MAPQ of 3 (2 loci), 1 (3 or 4 loci) or 0 (more), and their primary
+  record counts: one per read, or each of the best ones with
+  `--outSAMprimaryFlag AllBestScore`, among the first `--outSAMmultNmax`.
+- Each (site, cell, UMI) counts once: the base of the first record of that
+  UMI in the sorted BAM.
 - Sites with more than two alleles, or a REF or ALT longer than one base, are
   skipped. Chromosome names match with or without the `chr` prefix.
 - REF and ALT come from the VCF. When ALT is `.`, it is the most frequent
@@ -76,9 +80,13 @@ cannot write them):
   another becomes the UMI of its group with the most reads. Other reads with
   a barcode keep their UMI. Reads without a barcode get `-`.
 
-The gene is from `Gene`, or from the first feature of `--soloFeatures` when
-`Gene` is not counted, as in STAR. The tags need `--outSAMtype BAM
-SortedByCoordinate`, a whitelist and `--soloUMIdedup 1MM_All` first.
+The gene is from the first feature of `--soloFeatures`, as in STAR. That
+feature must be `Gene` or `GeneFull`. The tags need `--outSAMtype BAM
+SortedByCoordinate` and `--soloUMIdedup 1MM_All` first.
+
+Without a whitelist (`--soloCBwhitelist None`), a read's `CB` is its own
+barcode when STARsolo counted at least one read of that barcode in the first
+feature, and `-` otherwise, as in STAR 2.7.11b.
 
 Barcodes in the list are matched as they are: a Cell Ranger `barcodes.tsv.gz`
 has a `-1` suffix that STARsolo's barcodes do not have.
@@ -87,8 +95,11 @@ has a `-1` suffix that STARsolo's barcodes do not have.
 
 The tests compare custar with STAR 2.7.11b on mouse chr19 reads. The sorted
 BAM records are the same bytes, CB and UB included, with `--outSAMunmapped
-Within`, `--outFilterType BySJout` and each feature. The allele counts are
-the same files as cubam's cellsnp-lite on STAR 2.7.11b's sorted BAM.
+Within`, `--outFilterType BySJout`, each feature, no whitelist, and
+multimappers with `--outSAMprimaryFlag AllBestScore --outSAMmultNmax 2`. The
+allele counts are the same files as cubam's cellsnp-lite on STAR 2.7.11b's
+sorted BAM, for unique reads, with multimappers (MAPQ 0 and 1) and without a
+whitelist.
 
 On 5 million mouse 10x reads with 2 million sites, the counts are the same
 files as cubam's on custar's sorted BAM. Counting adds a few seconds to a run
