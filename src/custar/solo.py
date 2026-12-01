@@ -96,6 +96,7 @@ class Solo:
         # ("_ub": Gene as STAR >= 2.7.3a classifies the reads, for the UB tag only, when it differs from 2.7.2a's)
         self.rec = {f: {"exact": [], "one": [], "multi": []} for f in [*self.features, "_ub"]}
         self.mult_nmax = opt.outSAMmultNmax
+        self.qs_add = opt.outQSconversionAdd
         if "GeneFull" in self.features:
             self._gene_full(Path(gdir), len(gene_ids))
         # the feature whose UMI correction gives the UB tag (STAR >= 2.7.3a: the first of --soloFeatures)
@@ -163,8 +164,14 @@ class Solo:
                                 al.reads.Lread, al.reads.rlen0, al.reads.rlen1, t.trS, t.trE, t.trEmax, t.trExI,
                                 t.trExN, t.trStr, t.exSE, t.exLenCum, t.trGene, np.uint32(t.n_tr), np.int32(allow),
                                 np.int32(0), np.int32(self.strand), ng, gene))
-        ub_own = None  # the UB tag's genes when STAR >= 2.7.3a classifies the reads otherwise than 2.7.2a's Gene
-        if self.ub_needed and self.ub_feature == "Gene" and (allow != 3 or self.mult_nmax >= 0):
+        # the "_ub" records, for the UB tag only, when STAR >= 2.7.3a counts the UB feature otherwise than 2.7.2a:
+        # it classifies the reads into genes with every alignment and no transcriptome ban, and converts the
+        # qualities of the barcode reads (--outQSconversionAdd). ub_own: their genes, None for the UB feature's
+        ub_own = None
+        own_genes = self.ub_feature == "Gene" and (allow != 3 or self.mult_nmax >= 0)
+        if self.ub_needed and (own_genes or self.qs_add):
+            self.ub_own = True
+        if self.ub_needed and own_genes:
             ng2 = cp.zeros(n, dtype=cp.int32)
             gene2 = cp.zeros(n, dtype=cp.uint32)
             K.kernel("solo_genes")(grid, (BLOCK,),
@@ -173,7 +180,6 @@ class Solo:
                                     t.trExN, t.trStr, t.exSE, t.exLenCum, t.trGene, np.uint32(t.n_tr), np.int32(3),
                                     np.int32(1), np.int32(self.strand), ng2, gene2))
             ub_own = (ng2[rows].get(), gene2[rows].get())
-            self.ub_own = True
         match, cb, umi = match.get(), cb.get(), umi.get()
         ntr = nTr_of[rows].get()
         has = match >= 0
@@ -185,7 +191,8 @@ class Solo:
             mq_h = mq.reshape(m, k3)[cp.asarray(mm_rows)].get()
 
         ub_gene = np.full(m, -1, dtype=np.int64)
-        for f in self.features + (["_ub"] if ub_own is not None else []):
+        fres = {}  # the genes of each feature
+        for f in self.features + (["_ub"] if self.ub_own else []):
             st = self.feat[f]
             rec = self.rec[f]
             # SoloReadFeature::record, for the reads with a barcode
@@ -195,7 +202,7 @@ class Solo:
                 if f == "Gene":
                     fng, fgene = ng_h, gene_h
                 elif f == "_ub":
-                    fng, fgene = ub_own
+                    fng, fgene = ub_own if ub_own is not None else fres[self.ub_feature]
                 else:
                     g2 = cp.zeros(n, dtype=cp.int32)
                     ge2 = cp.zeros(n, dtype=cp.uint32)
@@ -203,13 +210,14 @@ class Solo:
                                                                np.int32(len(self.gene_ids)), np.int32(self.strand),
                                                                g2, ge2))
                     fng, fgene = g2[rows].get(), ge2[rows].get()
+                fres[f] = (fng, fgene)
                 st[1] += int((mapped & (fng == 0)).sum())
                 st[2] += int((mapped & (fng > 1)).sum())
                 st[3] += int((mapped & (fng > 1) & (ntr > 1)).sum())
                 ok = mapped & (fng == 1)
                 idx = np.flatnonzero(ok)
                 f1 = fgene[idx].astype(np.int64)
-                if f == ("_ub" if ub_own is not None else self.ub_feature):
+                if f == ("_ub" if self.ub_own else self.ub_feature):
                     ub_gene[idx] = f1
                 f2 = np.zeros(idx.size, dtype=np.int64)
                 rd = idx
@@ -306,6 +314,8 @@ class Solo:
             fe = resolve(f1, f2).get()
             k = fe >= 0  # (records of an unknown junction are skipped)
             fe, u, cbs, qs, nm = fe[k], u[k], cbs[k], qs[k].astype(np.int64), nm[k]
+            if f == "_ub" and self.qs_add:  # (STAR >= 2.7.3a converts the barcode qualities too, in readLoad)
+                qs = np.clip(qs + self.qs_add, 33, 126)
             best, accept = resolve_multi(cbs, qs, nm, exact_cnt)
             n_toomany = int((~accept).sum())  # nTooMany
             mrec = np.stack([best[accept], fe[accept], u[accept]], axis=1)
@@ -313,32 +323,34 @@ class Solo:
         d_exact = cp.asarray(exact_cnt) if exact_cnt.size else cp.zeros(1, cp.int64)
         d_wl = None if self.wl_yes else cp.asarray(wl.astype(np.int64))
 
+        # the records of each batch as columns (cb, f1, f2, umi), by ranges of barcodes
+        rows = {}
+        for kind in ("exact", "one"):
+            rows[kind] = KeyRows([tuple(x[:, c] for c in range(4)) for x in rec[kind]], 4)
+            rec[kind].clear()
+        rows["multi"] = KeyRows([tuple(mrec[:, c] for c in range(3))] if mrec is not None else [], 3)
+
         def count(lo, hi):
             """The records whose barcode (whitelist index, or the barcode itself without a whitelist) is in
             [lo, hi) (all: lo None), sorted and collapsed: (entries on the host, UB table or None, stats)."""
-            def take(lst):  # (cb, f1, f2, umi) records -> (cb, feature, umi) on the GPU
-                sel = [x if lo is None else x[(x[:, 0] >= lo) & (x[:, 0] < hi)] for x in lst]
-                a = cp.empty((sum(len(x) for x in sel), 4), dtype=cp.int64)
-                o = 0
-                for x in sel:
-                    a[o : o + len(x)] = cp.asarray(x)
-                    o += len(x)
-                return cp.stack([a[:, 0], resolve(a[:, 1], a[:, 2]), a[:, 3]], axis=1)
+            def take(kind):  # (cb, f1, f2, umi) records -> (cb, feature, umi) on the GPU
+                cb, f1, f2, umi = rows[kind].gpu(lo, hi)
+                return cp.stack([cb.astype(cp.int64), resolve(f1, f2), umi.astype(cp.int64)], axis=1)
 
             st = np.zeros(len(FEAT_STATS), dtype=np.int64)
-            ex = take(rec["exact"])
+            ex = take("exact")
             if d_wl is not None:
                 ex[:, 0] = cp.searchsorted(d_wl, ex[:, 0])
             ex = ex[ex[:, 1] >= 0]
             st[6] = len(ex)  # nExactMatch
-            one = take(rec["one"])
+            one = take("one")
             good = d_exact[one[:, 0]] > 0 if one.size else cp.zeros(0, cp.bool_)
             st[5] = int((~good).sum())  # nNoExactMatch
             one = one[good]
             recs = [ex, one[one[:, 1] >= 0]]
             del ex, one, good
             if mrec is not None:
-                recs.append(cp.asarray(mrec if lo is None else mrec[(mrec[:, 0] >= lo) & (mrec[:, 0] < hi)]))
+                recs.append(cp.stack([c.astype(cp.int64) for c in rows["multi"].gpu(lo, hi)], axis=1))
             allr = cp.concatenate(recs)
             del recs
             st[7] = len(allr)  # nMatch
@@ -355,24 +367,9 @@ class Solo:
 
         # all the records at once, or in ranges of barcodes when they do not fit on the GPU (the ranges hold
         # disjoint cells, so their rows follow each other in the sorted order)
-        space = np.arange(wl.size, dtype=np.int64) if self.wl_yes else wl.astype(np.int64)
-        nparts = 1
-        while True:
-            try:
-                if nparts == 1:
-                    parts = [count(None, None)]
-                else:
-                    cut = [int(space[i * space.size // nparts]) for i in range(nparts)] + [np.iinfo(np.int64).max]
-                    parts = [count(cut[i], cut[i + 1]) for i in range(nparts) if cut[i] < cut[i + 1]]
-                break
-            except cp.cuda.memory.OutOfMemoryError:
-                if nparts >= 4096 or space.size < 2 * nparts:
-                    raise
-                cp.get_default_memory_pool().free_all_blocks()
-                nparts *= 4
-        rec["exact"].clear()
-        rec["one"].clear()
+        parts = in_ranges(count, np.arange(wl.size, dtype=np.int64) if self.wl_yes else wl.astype(np.int64))
         rec["multi"] = []
+        rows = None  # (the host records)
         entries = np.concatenate([x[0] for x in parts]) if len(parts) > 1 else parts[0][0]
         for x in parts:
             feat += x[2]
@@ -446,6 +443,61 @@ class Solo:
         uns = {"custar": {"feature": f, "soloUMIdedup": self.dedup_names}}
         write_h5ad(f"{out_prefix}{self.out[0]}{f}.h5ad", indptr, cp.asarray(entries[:, 1].astype(np.int32)), values,
                    obs, var, uns)
+
+
+MAX_RANGES = 1 << 16  # ranges of keys at most when the GPU runs out of memory
+
+
+def in_ranges(count, space) -> list:
+    """[count(None, None)], or, when the GPU runs out of memory, count(lo, hi) over ranges [lo, hi) of the sorted
+    distinct keys of space: 4 times more ranges at each retry, down to one key per range."""
+    import cupy as cp
+
+    nparts = 1
+    while True:
+        try:
+            if nparts == 1:
+                return [count(None, None)]
+            cut = [int(space[i * space.size // nparts]) for i in range(nparts)] + [np.iinfo(np.int64).max]
+            return [count(cut[i], cut[i + 1]) for i in range(nparts)]
+        except MemoryError:  # (CuPy's OutOfMemoryError, and the bad_alloc of its Thrust sorts)
+            if nparts >= min(MAX_RANGES, space.size):
+                raise
+        cp.get_default_memory_pool().free_all_blocks()  # (out of the except: the failed arrays are released)
+        nparts = min(nparts * 4, space.size)
+
+
+class KeyRows:
+    """Rows kept on the host per batch, as tuples of columns (the first one the key), sent to the GPU: all of them,
+    or those whose key is in [lo, hi). For ranges, the batches are joined and sorted by the key once (the list of
+    batches is emptied)."""
+
+    def __init__(self, parts: list, ncol: int):
+        self.parts, self.ncol, self.sorted = parts, ncol, None
+
+    def gpu(self, lo, hi) -> tuple:
+        import cupy as cp
+
+        if lo is None and self.sorted is None:
+            out = []
+            for c in range(self.ncol):
+                cols = [p[c] for p in self.parts]
+                a = cp.empty(sum(len(x) for x in cols), dtype=cols[0].dtype if cols else np.int64)
+                o = 0
+                for x in cols:
+                    a[o : o + len(x)] = cp.asarray(np.ascontiguousarray(x))
+                    o += len(x)
+                out.append(a)
+            return tuple(out)
+        if self.sorted is None:
+            cols = [np.concatenate([p[c] for p in self.parts]) if self.parts else np.zeros(0, np.int64)
+                    for c in range(self.ncol)]
+            self.parts.clear()
+            order = np.argsort(cols[0], kind="stable")
+            self.sorted = [c[order] for c in cols]
+            del cols, order
+        i, j = (0, len(self.sorted[0])) if lo is None else np.searchsorted(self.sorted[0], [lo, hi])
+        return tuple(cp.asarray(c[i:j]) for c in self.sorted)
 
 
 _POW10 = np.array([math.pow(10.0, -q / 10.0) for q in range(34)])  # std::pow(10.0, -qin/10.0), qin 0..33

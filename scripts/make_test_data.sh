@@ -253,6 +253,13 @@ for f in reads_se reads_bc; do
 done
 QC=("${CBUB[@]/reads_se.fq/reads_se_qc.fq}"); QC=("${QC[@]/reads_bc.fq/reads_bc_qc.fq}")
 run_new star2711b_cbub_qc --runThreadN 4 --genomeDir star2711b_chr19 "${QC[@]}"
+# --outQSconversionAdd: STAR 2.7.11b converts the qualities of the barcode reads too (several 1MM matches)
+run_new star2711b_cbub_qs --runThreadN 4 --genomeDir star2711b_chr19 "${CBUB[@]}" --outQSconversionAdd -31
+# no read maps (their bases all N): STAR 2.7.11b writes the unmapped records, with their tags
+awk 'NR<=80 {if (NR%4==2) {gsub(/./, "N")} print}' reads_se.fq > reads_nomap.fq
+head -n 80 reads_bc.fq > reads_nomap_bc.fq
+NOMAP=("${CBUB[@]/reads_se.fq/reads_nomap.fq}"); NOMAP=("${NOMAP[@]/reads_bc.fq/reads_nomap_bc.fq}")
+run_new star2711b_cbub_nomap --runThreadN 1 --genomeDir star2711b_chr19 "${NOMAP[@]}" --outSAMunmapped Within
 waitall
 awk -F'\t' -v OFS='\t' '/^#/{print; next} {n++} n%7==0{$1="19"} n%11==0{$5=$5",G"} n%13==0{$5=$5"T"} {print}' \
     chr19_se.vcf > chr19_sites.vcf

@@ -100,6 +100,31 @@ def _decode(values: np.ndarray, L: int) -> list[str]:
     return decode(values, L)
 
 
+def _calls(bc, ref, alt, min_count: int, min_maf: float):
+    """Per site (rows of base counts bc, REF and ALT codes from the VCF, -1 for none): kept, and the REF and ALT
+    of cellsnp-lite (inferred when the VCF has none)."""
+    n = bc.shape[0]
+    tc = bc.sum(axis=1)
+    inf_ref, inf_alt = _infer_allele(bc)
+    kept = (tc >= min_count) & (tc > 0) & ~(bc[np.arange(n), inf_alt] < tc * min_maf)
+    no_ref = ref < 0
+    ref = np.where(no_ref, inf_ref, ref).astype(np.int8)
+    alt = np.where(no_ref, inf_alt, np.where(alt < 0, _infer_alt(bc, ref), alt)).astype(np.int8)
+    return kept, ref, alt
+
+
+def _lexsort2(minor, major) -> np.ndarray:
+    """The order by (major, minor), sorted on the GPU, or on the host when it does not fit."""
+    import cupy as cp
+
+    try:
+        return cp.lexsort(cp.stack([cp.asarray(minor), cp.asarray(major)])).get()
+    except MemoryError:
+        pass
+    cp.get_default_memory_pool().free_all_blocks()
+    return np.lexsort((minor, major))
+
+
 class ReadBarcodes:
     """The barcode of the reads STARsolo saw (Solo.add), kept for those that need their CB and UB at the end: the
     reads with a barcode, mapped or with an unmapped record. Per read 16 bytes: its index (uint32, as STAR's iRead),
@@ -138,81 +163,126 @@ class ReadBarcodes:
             j = np.flatnonzero(match > 1)
             if j.size:
                 pos = np.searchsorted(mm, sel[j])
-                self.multi.append((iread[j], info["mcb"][pos], info["mq"][pos], match[j]))
+                w = int(match[j].max())  # (the candidates of the batch, of the 3 x cbL kept per read)
+                self.multi.append((iread[j], info["mcb"][pos, :w].astype(np.int32), info["mq"][pos, :w],
+                                   match[j].astype(np.int32)))
 
-    def resolve(self, solo):
-        """(iread sorted, cb, ub): per read kept, its CB (the barcode as 2 bits per base, -1: "-") and UB (the UMI,
-        -1: "-"). Reads not kept have neither."""
+    def resolve(self, solo, qs_add: int = 0):
+        """(iread sorted, cb, ub) on the host: per read kept, its CB (the barcode as 2 bits per base, -1: "-") and
+        UB (the UMI, -1: "-"). Reads not kept have neither. Computed on the GPU a slice of reads at a time.
+        qs_add: --outQSconversionAdd, which STAR >= 2.7.3a applies to the qualities of the barcode reads too."""
         import cupy as cp
 
         if not self.parts:
             z = np.zeros(0, dtype=np.int64)
             return z.astype(np.uint32), z, z
-        iread = cp.asarray(np.concatenate([p[0] for p in self.parts]))
-        order = cp.argsort(iread)
+        iread = np.concatenate([p[0] for p in self.parts])
+        order = _argsort(iread)
         iread = iread[order]
-        code, umi, gene = (cp.asarray(np.concatenate([p[k] for p in self.parts]))[order] for k in (1, 2, 3))
+        code, umi, gene = (np.concatenate([p[k] for p in self.parts])[order] for k in (1, 2, 3))
         self.parts = []
-        code = code.astype(cp.int64)
+        del order
+        # several 1MM matches: the candidate whose posterior passes cbMinP, a batch at a time
+        mpos, midx = [np.zeros(0, np.int64)], [np.zeros(0, np.int64)]
         if solo.wl_yes:
-            exact = cp.asarray(solo.exact_cnt)
-            idx = cp.where(code >= 0, code, -1)
-            one = cp.flatnonzero(code <= -2)
-            if one.size:
-                w = -2 - code[one]
-                idx[one] = cp.where(exact[w] > 0, w, -1)  # (a single 1MM match counts with exact reads only)
-            del one
-            if self.multi:
-                k3 = max(x[1].shape[1] for x in self.multi)
-                mi = np.concatenate([x[0] for x in self.multi])
-                cand = np.concatenate([np.pad(x[1], ((0, 0), (0, k3 - x[1].shape[1]))) for x in self.multi])
-                qual = np.concatenate([np.pad(x[2], ((0, 0), (0, k3 - x[2].shape[1]))) for x in self.multi])
-                nm = np.concatenate([x[3] for x in self.multi]).astype(np.int64)
-                self.multi = []
-                j = cp.searchsorted(iread, cp.asarray(mi))
-                best, accept = resolve_multi(np.maximum(cand, 0), qual.astype(np.int64), nm, solo.exact_cnt)
-                idx[j[cp.asarray(accept)]] = cp.asarray(best[accept])
-            cb = cp.where(idx >= 0, cp.asarray(solo.wl.astype(np.int64))[cp.maximum(idx, 0)], -1)
-        else:
-            # no whitelist: the barcodes STARsolo counted in the UB feature have one, the others "-" (STAR's
-            # SoloReadFeature::inputRecords, its tentative whitelist)
-            bwl = cp.asarray((solo.ub_wl if solo.ub_wl is not None else np.zeros(0)).astype(np.int64))
-            if bwl.size:
-                idx = cp.minimum(cp.searchsorted(bwl, code), bwl.size - 1)
-                idx = cp.where(bwl[idx] == code, idx, -1)
-            else:
-                idx = cp.full(code.size, -1, dtype=cp.int64)
-            cb = cp.where(idx >= 0, code, -1)
-        del code
-        ub = cp.where(idx >= 0, umi.astype(cp.int64), -1)
-        counted = cp.flatnonzero((idx >= 0) & (gene >= 0))
+            for mi, cand, qual, nm in self.multi:
+                q = qual.astype(np.int64)
+                if qs_add:
+                    q = np.clip(q + qs_add, 33, 126)  # (readLoad)
+                best, accept = resolve_multi(cand, q, nm, solo.exact_cnt)
+                mpos.append(np.searchsorted(iread, mi[accept]))
+                midx.append(best[accept].astype(np.int64))
+        self.multi = []
+        mpos, midx = np.concatenate(mpos), np.concatenate(midx)
+        o = np.argsort(mpos, kind="stable")
+        mpos, midx = mpos[o], midx[o]
         t = solo.ub_table
-        if t is not None and counted.size and len(t):
-            ub[counted] = _lookup_ub(cp.asarray(t), idx[counted], gene[counted].astype(cp.int64),
-                                     umi[counted].astype(cp.int64))
-        return iread.get(), cb.get(), ub.get()
+        index = _UBIndex(t) if t is not None and len(t) else None
+        if solo.wl_yes:
+            d_exact = cp.asarray(solo.exact_cnt if solo.exact_cnt.size else np.zeros(1, np.int64))
+            d_wl = cp.asarray(solo.wl.astype(np.int64) if solo.wl.size else np.zeros(1, np.int64))
+        else:  # the barcodes STARsolo counted in the UB feature (STAR's SoloReadFeature::inputRecords)
+            bwl = cp.asarray((solo.ub_wl if solo.ub_wl is not None else np.zeros(0)).astype(np.int64))
+        n = iread.size
+        cb_out = np.empty(n, dtype=np.int64)
+        ub_out = np.empty(n, dtype=np.int64)
+        for s in range(0, n, RESOLVE_SLICE):
+            e = min(n, s + RESOLVE_SLICE)
+            c = cp.asarray(code[s:e]).astype(cp.int64)
+            if solo.wl_yes:
+                idx = cp.where(c >= 0, c, -1)
+                one = cp.flatnonzero(c <= -2)
+                if one.size:
+                    w = -2 - c[one]
+                    idx[one] = cp.where(d_exact[w] > 0, w, -1)  # (a single 1MM match counts with exact reads only)
+                i, j = np.searchsorted(mpos, [s, e])
+                if j > i:
+                    idx[cp.asarray(mpos[i:j] - s)] = cp.asarray(midx[i:j])
+                cb = cp.where(idx >= 0, d_wl[cp.maximum(idx, 0)], -1)
+            else:
+                if bwl.size:
+                    idx = cp.minimum(cp.searchsorted(bwl, c), bwl.size - 1)
+                    idx = cp.where(bwl[idx] == c, idx, -1)
+                else:
+                    idx = cp.full(c.size, -1, dtype=cp.int64)
+                cb = cp.where(idx >= 0, c, -1)
+            u = cp.asarray(umi[s:e]).astype(cp.int64)
+            g = cp.asarray(gene[s:e]).astype(cp.int64)
+            ub = cp.where(idx >= 0, u, -1)
+            counted = cp.flatnonzero((idx >= 0) & (g >= 0))
+            if index is not None and counted.size:
+                ub[counted] = index.lookup(idx[counted], g[counted], u[counted])
+            cb_out[s:e] = cb.get()
+            ub_out[s:e] = ub.get()
+            del c, idx, cb, u, g, ub, counted
+        return iread, cb_out, ub_out
 
 
-def _lookup_ub(t, cb, gene, umi):
-    """The corrected UMI of each (cb, gene, umi) in the UB table (cupy rows (cb, gene, umi, corrected), sorted)."""
+RESOLVE_SLICE = 1 << 25  # reads resolved at once on the GPU
+
+
+def _argsort(a: np.ndarray) -> np.ndarray:
+    """The order of a (distinct values), sorted on the GPU, or on the host when it does not fit."""
     import cupy as cp
 
-    g = (t[:, 0] << 24) | t[:, 1]  # cb index < 2^39, gene < 2^24
-    new = cp.ones(len(t), dtype=cp.bool_)
-    new[1:] = g[1:] != g[:-1]
-    gstart = cp.flatnonzero(new)
-    keys = g[gstart]
-    rank = cp.cumsum(new) - 1
-    comb = (rank.astype(cp.uint64) << cp.uint64(32)) | t[:, 2].astype(cp.uint64)
-    q = (cb << 24) | gene
-    r = cp.searchsorted(keys, q)
-    if not bool((keys[cp.minimum(r, keys.size - 1)] == q).all()):
-        raise RuntimeError("UB: a counted read's (cell, gene) is not in the UMI table")
-    qc = (r.astype(cp.uint64) << cp.uint64(32)) | umi.astype(cp.uint64)
-    i = cp.searchsorted(comb, qc)
-    if not bool((comb[cp.minimum(i, comb.size - 1)] == qc).all()):
-        raise RuntimeError("UB: a counted read's UMI is not in the UMI table")
-    return t[i, 3]
+    try:
+        return cp.argsort(cp.asarray(a)).get()
+    except MemoryError:
+        pass
+    cp.get_default_memory_pool().free_all_blocks()
+    return np.argsort(a, kind="stable")
+
+
+class _UBIndex:
+    """The UB table (host rows (cb, gene, umi, corrected umi), sorted) on the GPU, to look up corrected UMIs."""
+
+    def __init__(self, t: np.ndarray):
+        import cupy as cp
+
+        g = (cp.asarray(np.ascontiguousarray(t[:, 0])) << 24) | cp.asarray(np.ascontiguousarray(t[:, 1]))
+        new = cp.ones(len(t), dtype=cp.bool_)  # (cb index < 2^39, gene < 2^24)
+        new[1:] = g[1:] != g[:-1]
+        self.keys = g[cp.flatnonzero(new)]
+        del g
+        rank = (cp.cumsum(new) - 1).astype(cp.uint64)
+        del new
+        self.comb = (rank << cp.uint64(32)) | cp.asarray(np.ascontiguousarray(t[:, 2])).astype(cp.uint64)
+        del rank
+        self.corr = cp.asarray(t[:, 3].astype(np.uint32))
+
+    def lookup(self, cb, gene, umi):
+        """The corrected UMI of each (cb, gene, umi) (cupy int64)."""
+        import cupy as cp
+
+        q = (cb << 24) | gene
+        r = cp.searchsorted(self.keys, q)
+        if not bool((self.keys[cp.minimum(r, self.keys.size - 1)] == q).all()):
+            raise RuntimeError("UB: a counted read's (cell, gene) is not in the UMI table")
+        qc = (r.astype(cp.uint64) << cp.uint64(32)) | umi.astype(cp.uint64)
+        i = cp.searchsorted(self.comb, qc)
+        if not bool((self.comb[cp.minimum(i, self.comb.size - 1)] == qc).all()):
+            raise RuntimeError("UB: a counted read's UMI is not in the UMI table")
+        return self.corr[i].astype(cp.int64)
 
 
 class CellSNP:
@@ -249,6 +319,14 @@ class CellSNP:
         self.n_sites = int(g.size)
         self.parts = []  # per batch: (site, k2, k1, base), deduplicated per (site, cb, umi, gene) in the batch
         self.stats = {"reads": 0, "read_sites": 0}
+        self.names = None  # the cells of --soloSNPbarcodes (read now: a bad file fails before the alignment)
+        if opt.soloSNPbarcodes != "-":
+            names = [x.strip() for x in _read_lines(opt.soloSNPbarcodes) if x.strip()]
+            if len(set(names)) != len(names):
+                raise ValueError(f"--soloSNPbarcodes {opt.soloSNPbarcodes}: duplicate barcodes")
+            if "-" in names:  # (cellsnp-lite would count the reads without a barcode in that column)
+                raise ValueError(f"--soloSNPbarcodes {opt.soloSNPbarcodes}: '-' is not a barcode")
+            self.names = names
 
     def add(self, al, info: dict, ids, filt=None) -> np.ndarray:
         """One batch: info from Solo.add, ids the input index of each read (cupy), filt its QC-fail marks (cupy
@@ -310,101 +388,120 @@ class CellSNP:
         return has
 
     def write(self, outdir, tags, solo) -> dict:
-        """The cellsnp-lite files in outdir; tags: ReadBarcodes.resolve's (iread, cb, ub)."""
+        """The cellsnp-lite files in outdir; tags: ReadBarcodes.resolve's (iread, cb, ub). The hits are counted on
+        the GPU, in ranges of sites when they do not fit (each site is counted on its own)."""
         import cupy as cp
+
+        from .solo import ROWS_TEXT_CHUNK, KeyRows, in_ranges
 
         o = self.opt
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
-        t_iread, t_cb, t_ub = (cp.asarray(x) for x in tags)
-        if self.parts:
-            site, k2, k1, base = (cp.asarray(np.concatenate([x[k] for x in self.parts])) for k in range(4))
-        else:
-            site = k2 = k1 = base = cp.zeros(0, dtype=cp.uint64)
-        self.parts = []
-        site, base = site.astype(cp.int64), base.astype(cp.int64)
-        if site.size:
-            iread = (k2 >> cp.uint64(32)).astype(cp.uint32)
-            j = cp.minimum(cp.searchsorted(t_iread, iread), max(t_iread.size - 1, 0))
-            if not bool((t_iread[j] == iread).all()):
-                raise RuntimeError("--soloSNPsites: a read without its barcode")
-            cb, ub = t_cb[j], t_ub[j]
-            del iread, j
-        else:
-            cb = ub = site
-        # the cells: the barcode list, or every barcode with a read at a site
-        if o.soloSNPbarcodes != "-":
-            names = [x.strip() for x in _read_lines(o.soloSNPbarcodes) if x.strip()]
-            if len(set(names)) != len(names):
-                raise ValueError(f"--soloSNPbarcodes {o.soloSNPbarcodes}: duplicate barcodes")
-            # barcode -> cell (names that are not a barcode of cbL bases match no read)
-            vals, cells = [], []
-            for i, nm in enumerate(names):
-                v = _encode(nm, solo.cbL)
-                if v is not None:
-                    vals.append(v)
-                    cells.append(i)
-            vals = np.array(vals, dtype=np.int64)
-            o2 = np.argsort(vals)
-            d_vals, d_cells = cp.asarray(vals[o2]), cp.asarray(np.array(cells, dtype=np.int64)[o2])
-            if d_vals.size:
-                j = cp.minimum(cp.searchsorted(d_vals, cb), d_vals.size - 1)
-                cell = cp.where((cb >= 0) & (d_vals[j] == cb), d_cells[j], -1)
-            else:
-                cell = cp.full(cb.size, -1, dtype=cp.int64)
-        else:
-            present = cp.unique(cb[cb >= 0])
-            names = _decode(present.get().astype(np.uint64), solo.cbL)
-            cell = cp.where(cb >= 0, cp.searchsorted(present, cp.maximum(cb, 0)), -1)
-        nc = max(len(names), 1)
-        k = cell >= 0
-        site, cell, ub, k1, k2, base = site[k], cell[k], ub[k], k1[k], k2[k], base[k]
-        # one count per (site, cell, UB): the first record in the sorted BAM (k1, then the read and its record)
-        order = cp.lexsort(cp.stack([k2, k1, ub.astype(cp.uint64), cell.astype(cp.uint64), site.astype(cp.uint64)]))
-        site, cell, ub, base = site[order], cell[order], ub[order], base[order]
-        first = cp.ones(site.size, dtype=cp.bool_)
-        first[1:] = (site[1:] != site[:-1]) | (cell[1:] != cell[:-1]) | (ub[1:] != ub[:-1])
-        site, cell, base = site[first], cell[first], base[first]
+        t_iread, t_cb, t_ub = tags
+        d_iread = cp.asarray(t_iread)
+        rows = KeyRows(self.parts, 4)  # (site, k2, k1, base)
+        listed = None
+        if self.names is not None:  # barcode -> cell (names that are not a barcode of cbL bases match no read)
+            vals = np.array([v for v in (_encode(x, solo.cbL) for x in self.names) if v is not None], dtype=np.int64)
+            listed = cp.asarray(np.sort(vals))
+        ref_all = _base_code(self.sites["ref"])[self.order]
+        alt_all = _base_code(self.sites["alt"])[self.order]
         ns = self.n_sites
-        bc = cp.zeros(ns * 5, dtype=cp.int64)
-        cp.add.at(bc, site * 5 + base, 1)
-        bc = bc.reshape(ns, 5).get()
+
+        def count(lo, hi):
+            """The sites [lo, hi) (all: lo None): their base counts, calls and (site, cell barcode, AD, DP, OTH) of
+            the kept ones, on the host, and the barcodes with a hit."""
+            s0, s1 = (0, ns) if lo is None else (lo, min(hi, ns))
+            site, k2, k1, base = rows.gpu(lo, hi)
+            site, base = site.astype(cp.int64), base.astype(cp.int64)
+            cb = ub = site
+            if site.size:
+                iread = (k2 >> cp.uint64(32)).astype(cp.uint32)
+                j = cp.minimum(cp.searchsorted(d_iread, iread), max(d_iread.size - 1, 0))
+                if not bool((d_iread[j] == iread).all()):
+                    raise RuntimeError("--soloSNPsites: a read without its barcode")
+                jh = j.get()
+                cb, ub = cp.asarray(t_cb[jh]), cp.asarray(t_ub[jh])
+                del iread, j, jh
+            present = cp.unique(cb[cb >= 0]).get()
+            if listed is not None and listed.size:
+                j = cp.minimum(cp.searchsorted(listed, cb), listed.size - 1)
+                cb = cp.where(listed[j] == cb, cb, -1)
+            elif listed is not None:
+                cb = cp.full(cb.size, -1, dtype=cp.int64)
+            k = cb >= 0
+            site, cb, ub, k1, k2, base = site[k], cb[k], ub[k], k1[k], k2[k], base[k]
+            # one count per (site, cell, UB): the first record in the sorted BAM (k1, then the read and its record)
+            if site.size:
+                order = cp.lexsort(cp.stack([k2, k1, ub.astype(cp.uint64), cb.astype(cp.uint64),
+                                             site.astype(cp.uint64)]))
+                site, cb, ub, base = site[order], cb[order], ub[order], base[order]
+                del order
+            del k1, k2
+            first = cp.ones(site.size, dtype=cp.bool_)
+            first[1:] = (site[1:] != site[:-1]) | (cb[1:] != cb[:-1]) | (ub[1:] != ub[:-1])
+            site, cb, base = site[first], cb[first], base[first]
+            if site.size:
+                bc = cp.bincount((site - s0) * 5 + base, minlength=(s1 - s0) * 5)[: (s1 - s0) * 5]
+                bc = bc.reshape(s1 - s0, 5).get().astype(np.int64)
+            else:
+                bc = np.zeros((s1 - s0, 5), dtype=np.int64)
+            kept, ref, alt = _calls(bc, ref_all[s0:s1], alt_all[s0:s1], o.soloSNPminCOUNT, o.soloSNPminMAF)
+            # per (site, cell): AD, DP and OTH of the kept sites
+            d_ref, d_alt, d_kept = (cp.asarray(x) for x in (ref, alt, kept))
+            ls = site - s0
+            k = d_kept[ls]
+            site, cb, base, ls = site[k], cb[k], base[k], ls[k]
+            out = (np.zeros(0, np.int64),) * 5
+            if site.size:
+                is_alt = base == d_alt[ls]
+                is_ref = base == d_ref[ls]
+                order = cp.lexsort(cp.stack([cb, site]))
+                site, cb, is_alt, is_ref = site[order], cb[order], is_alt[order], is_ref[order]
+                new = cp.ones(site.size, dtype=cp.bool_)
+                new[1:] = (site[1:] != site[:-1]) | (cb[1:] != cb[:-1])
+                inv = cp.cumsum(new) - 1
+                m = int(inv[-1]) + 1
+                AD = cp.bincount(inv, weights=is_alt.astype(cp.float64), minlength=m).astype(cp.int64)
+                DP = cp.bincount(inv, weights=(is_alt | is_ref).astype(cp.float64), minlength=m).astype(cp.int64)
+                OTH = cp.bincount(inv, minlength=m).astype(cp.int64) - DP
+                first = cp.flatnonzero(new)
+                out = (site[first].get(), cb[first].get(), AD.get(), DP.get(), OTH.get())
+            return bc, kept, ref, alt, out, present
+
+        parts = in_ranges(count, np.arange(ns, dtype=np.int64))
+        rows = None  # (the hits)
+        bc = np.concatenate([x[0] for x in parts]) if parts else np.zeros((0, 5), np.int64)
+        kept, ref, alt = (np.concatenate([x[k] for x in parts]) for k in (1, 2, 3))
+        site, cbv, AD, DP, OTH = (np.concatenate([x[4][k] for x in parts]) for k in range(5))
+        # the cells: the barcode list, or every barcode with a hit, sorted
+        if self.names is not None:
+            names = self.names
+            vals = np.array([_encode(x, solo.cbL) if _encode(x, solo.cbL) is not None else -1 for x in names],
+                            dtype=np.int64)
+            o2 = np.argsort(vals, kind="stable")
+            ce = o2[np.searchsorted(vals[o2], cbv)] if cbv.size else cbv
+        else:
+            present = np.unique(np.concatenate([x[5] for x in parts])) if parts else np.zeros(0, np.int64)
+            names = _decode(present.astype(np.uint64), solo.cbL)
+            ce = np.searchsorted(present, cbv)
+        del parts
         tc = bc.sum(axis=1)
-        _, inf_alt = _infer_allele(bc)
-        kept = (tc >= o.soloSNPminCOUNT) & (tc > 0) & ~(bc[np.arange(ns), inf_alt] < tc * o.soloSNPminMAF)
-        ref = _base_code(self.sites["ref"])[self.order]
-        alt = _base_code(self.sites["alt"])[self.order]
-        inf_ref, inf_alt = _infer_allele(bc)
-        no_ref = ref < 0
-        ref = np.where(no_ref, inf_ref, ref).astype(np.int8)
-        alt = np.where(no_ref, inf_alt, np.where(alt < 0, _infer_alt(bc, ref), alt)).astype(np.int8)
-        # per (site, cell): AD, DP and OTH of the kept sites
-        d_ref, d_alt, d_kept = cp.asarray(ref), cp.asarray(alt), cp.asarray(kept)
-        sc = site * nc + cell
-        is_alt = base == d_alt[site]
-        is_ref = base == d_ref[site]
-        k = d_kept[site]
-        sc, is_alt, is_ref = sc[k], is_alt[k], is_ref[k]
-        usc, inv = cp.unique(sc, return_inverse=True)
-        AD = cp.bincount(inv, weights=is_alt.astype(cp.float64), minlength=usc.size).astype(cp.int64)
-        DP = cp.bincount(inv, weights=(is_alt | is_ref).astype(cp.float64), minlength=usc.size).astype(cp.int64)
-        OTH = cp.bincount(inv, minlength=usc.size).astype(cp.int64) - DP
         # the kept sites in input order, numbered from 0
         kept_rows = np.flatnonzero(kept)
         input_row = self.order[kept_rows]
         rank = np.argsort(input_row, kind="stable")
         new_index = np.zeros(ns, dtype=np.int64)
         new_index[kept_rows[rank]] = np.arange(kept_rows.size)
-        st = cp.asarray(new_index)[usc // nc]
-        ce = usc % nc
-        o2 = cp.lexsort(cp.stack([ce, st]))
+        st = new_index[site]
+        o2 = _lexsort2(ce, st)
         st, ce, AD, DP, OTH = st[o2] + 1, ce[o2] + 1, AD[o2], DP[o2], OTH[o2]
         ks = kept_rows[rank]
-        rows = input_row[rank]
+        rows_in = input_row[rank]
         s_ad = bc[ks, alt[ks].astype(np.int64)]
         s_dp = s_ad + bc[ks, ref[ks].astype(np.int64)]
         letters = np.array(list("ACGTN"))
-        sub = self.sites.iloc[rows]
+        sub = self.sites.iloc[rows_in]
         lines = (sub["chrom"].astype(str) + "\t" + sub["pos"].astype(str) + "\t.\t" + letters[ref[ks]] + "\t" +
                  letters[alt[ks]] + "\t.\tPASS\tAD=" + s_ad.astype(str) + ";DP=" + s_dp.astype(str) + ";OTH=" +
                  (tc[ks] - s_dp).astype(str))
@@ -413,11 +510,12 @@ class CellSNP:
             fh.write("\n".join(lines) + ("\n" if len(lines) else ""))
         (outdir / "cellSNP.samples.tsv").write_text("".join(x + "\n" for x in names))
         for name, v in (("AD", AD), ("DP", DP), ("OTH", OTH)):
-            nz = v > 0
+            nz = np.flatnonzero(v > 0)
             with open(outdir / f"cellSNP.tag.{name}.mtx", "wb") as fh:
                 fh.write(b"%%MatrixMarket matrix coordinate integer general\n%\n")
-                fh.write(f"{kept_rows.size}\t{len(names)}\t{int(nz.sum())}\n".encode())
-                if bool(nz.any()):
-                    fh.write(rows_text([st[nz], ce[nz], v[nz]], "\t"))
+                fh.write(f"{kept_rows.size}\t{len(names)}\t{nz.size}\n".encode())
+                for i in range(0, nz.size, ROWS_TEXT_CHUNK):  # (formatted on the GPU, a block at a time)
+                    z = nz[i : i + ROWS_TEXT_CHUNK]
+                    fh.write(rows_text([st[z], ce[z], v[z]], "\t"))
         return {"sites": self.n_sites_in, "sites_on_contigs": self.n_found, "sites_kept": int(kept_rows.size),
                 "cells": len(names), **self.stats}
