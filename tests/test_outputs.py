@@ -447,9 +447,15 @@ def test_solo_snp_barcodes_refused(tmp_path):
 
 
 def test_solo_options_refused():
-    """--outSAMattributes None / Standard / All take no other attribute (STAR writes no CB / UB after them), and
-    CellRanger4 clipping takes no --clip5pNbases (STAR 2.7.11b drops those bases from the 3' end)."""
+    """--outSAMattributes None / Standard / All take no other attribute (STAR writes no CB / UB after them),
+    CellRanger4 clipping takes no --clip5pNbases (STAR 2.7.11b drops those bases from the 3' end), and --soloType
+    accepts Droplet and CB_UMI_Simple only."""
+    import inspect
+
+    from custar.cli import option_sections, parse
     from custar.options import StarOptions, cr4_adapter, solo_tags
+    from custar.run import align_reads
+    from custar.solo import Solo
 
     assert solo_tags(StarOptions(outSAMattributes=("NH", "CB", "UB")))
     for first in ("None", "Standard", "All"):
@@ -458,6 +464,15 @@ def test_solo_options_refused():
         cr4_adapter(StarOptions(clipAdapterType="CellRanger4", clip5pNbases=(5,)))
     with pytest.raises(ValueError, match="clip3pAdapterSeq"):  # (STAR: one value at most)
         cr4_adapter(StarOptions(clipAdapterType="CellRanger4", clip3pAdapterSeq=("-", "-")))
+    run, opt = parse(["--genomeDir", "g", "--readFilesIn", "r1.fq", "r2.fq", "--soloType", "CB_UMI_Simple",
+                      "--outBAMcompression", "6"])
+    assert opt.soloType == "CB_UMI_Simple"
+    assert run["outBAMcompression"] == 6
+    assert run["groupBases"] == inspect.signature(align_reads).parameters["group_bases"].default == 50_000_000
+    marks = {name: mark for _, rows in option_sections() for name, mark in rows}
+    assert marks["outBAMcompression"] == ""
+    with pytest.raises(ValueError, match="CB_UMI_Simple"):
+        Solo(StarOptions(soloType="CB_UMI_Complex"), None, [], [])
 
 
 @pytest.mark.parametrize("case", ["se", "pe"])

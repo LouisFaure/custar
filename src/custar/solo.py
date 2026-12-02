@@ -1,5 +1,6 @@
-"""STARsolo (--soloType Droplet, --soloFeatures Gene SJ GeneFull): the cell barcodes and UMIs of the reads, their
-genes or junctions, then the UMIs collapsed per cell and feature into the matrices of Solo.out/, as STAR 2.7.2a."""
+"""STARsolo (--soloType Droplet / CB_UMI_Simple, --soloFeatures Gene SJ GeneFull): the cell barcodes and UMIs of the
+reads, their genes or junctions, then the UMIs collapsed per cell and feature into the matrices of Solo.out/, as STAR
+2.7.2a."""
 
 from __future__ import annotations
 
@@ -35,8 +36,8 @@ class Solo:
     def __init__(self, opt, tr_db, gene_ids, gene_names, gdir=None):
         import cupy as cp
 
-        if opt.soloType != "Droplet":
-            raise ValueError("--soloType: None or Droplet")
+        if opt.soloType not in ("Droplet", "CB_UMI_Simple"):
+            raise ValueError("--soloType: None, Droplet or CB_UMI_Simple")
         self.features = list(dict.fromkeys(opt.soloFeatures))
         if not set(self.features) <= set(FEATURES):
             raise ValueError("--soloFeatures: Gene, SJ, GeneFull")

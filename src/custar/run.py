@@ -32,7 +32,7 @@ def align_reads(
     out_prefix: str | Path,
     r2: str | Path | None = None,
     opt: StarOptions | None = None,
-    group_bases: int = 200_000_000,
+    group_bases: int = 50_000_000,
     level: int = 1,
     command_line: str = "",
     verbose: bool = False,
@@ -128,7 +128,7 @@ def align_reads(
 
         what = "--outSAMattributes CB UB" if want_tags else "--soloSNPsites"
         if solo is None:
-            raise ValueError(f"{what}: needs STARsolo (--soloType Droplet)")
+            raise ValueError(f"{what}: needs STARsolo (--soloType Droplet or CB_UMI_Simple)")
         if solo.ub_feature == "SJ":
             raise ValueError(f"{what}: the first of --soloFeatures is Gene or GeneFull (its UMIs give the UB tag)")
         if opt.soloUMIdedup[0] != "1MM_All":

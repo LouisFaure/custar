@@ -103,7 +103,7 @@ custar writes the files that STAR writes, under `--outFileNamePrefix`:
 : With `--quantMode GeneCounts TranscriptomeSAM`.
 
 `Solo.out/`
-: With `--soloType Droplet`: the matrices, barcodes, features and stats of
+: With `--soloType Droplet` (or `CB_UMI_Simple`): the matrices, barcodes, features and stats of
   STARsolo. With `--soloOutFormat h5ad` (custar's option, `pip install
   'custar[h5ad]'`), each feature's matrix is also, or instead with `h5ad`
   alone, an AnnData file `Solo.out/<feature>.h5ad`: the cells with a count

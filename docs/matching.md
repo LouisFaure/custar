@@ -36,9 +36,9 @@ custar follows these STAR options (`custar --help` lists them all):
 - all the seed, window, alignment, filter and score options;
 - `--twopassMode Basic` (with `--sjdbInsertSave All`, the inserted genome in `_STARgenome`; `--twopass1readsN`);
 - `--outFilterType BySJout`;
-- STARsolo: `--soloType Droplet --soloFeatures Gene SJ GeneFull`, with a whitelist or None (`--soloCB*`, `--soloUMI*`,
-  `--soloStrand`, `--soloUMIdedup`, `--soloOutFileNames`): the matrices, `barcodes.tsv`, `genes.tsv` and stats of
-  `Solo.out/`;
+- STARsolo: `--soloType Droplet` (or `CB_UMI_Simple`) `--soloFeatures Gene SJ GeneFull`, with a whitelist or None
+  (`--soloCB*`, `--soloUMI*`, `--soloStrand`, `--soloUMIdedup`, `--soloOutFileNames`): the matrices, `barcodes.tsv`,
+  `genes.tsv` and stats of `Solo.out/`;
 - `--quantMode GeneCounts TranscriptomeSAM` (`--quantTranscriptomeBan`); the primary alignment of
   `Aligned.toTranscriptome.out.bam` is drawn as STAR draws it on one thread;
 - chimeric detection (`--chimSegmentMin` and the other `--chim*` options): `--chimOutType Junctions,

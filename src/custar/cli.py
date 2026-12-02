@@ -25,7 +25,7 @@ Options of later STAR versions (the output of STAR 2.7.11b):
   --clipAdapterType CellRanger4 [--clip5pAdapterSeq SEQ]
                         clip the 5' TSO (10x by default) and the 3' polyA tail of single reads, as Cell Ranger 4+
 
-custar extensions of STARsolo (--soloType Droplet):
+custar extensions of STARsolo (--soloType Droplet or CB_UMI_Simple):
   --soloOutFormat MTX|h5ad ...
                         MTX: STAR's matrix files (default); h5ad: Solo.out/<feature>.h5ad (cells x features,
                         compressed on the GPU; needs custar[h5ad]); both together write both
@@ -56,7 +56,7 @@ IGNORED = {"runThreadN": "*", "readFilesCommand": "*", "genomeLoad": "*", "outTm
            # used only by STAR's long-read build
            "winReadCoverageRelativeMin": "*", "winReadCoverageBasesMin": "*",
            # supported at STAR's defaults only
-           "outBAMcompression": "*", "limitOutSJcollapsed": "*", "limitOutSJoneRead": "*",
+           "limitOutSJcollapsed": "*", "limitOutSJoneRead": "*",
            "outSJtype": ["Standard"], "parametersFiles": ["-"]}
 
 
@@ -111,11 +111,11 @@ def parse(argv: list[str]) -> tuple[dict, StarOptions]:
             run[name] = int(vals[0])
         elif name in ("verbose", "genomePacked"):
             run[name] = True
+        elif name == "outBAMcompression":
+            run[name] = max(1, min(9, int(vals[0]))) if vals and int(vals[0]) > 0 else 1
         elif name in fields:
             kw[name] = _convert(name, vals, fields[name].default)
         elif name in IGNORED:
-            if name == "outBAMcompression":
-                run[name] = max(1, min(9, int(vals[0]))) if vals and int(vals[0]) > 0 else 1
             allowed = IGNORED[name]
             if allowed != "*" and vals != allowed:
                 raise ValueError(f"--{name} {' '.join(vals)}: not supported yet (only {' '.join(allowed)})")
@@ -141,8 +141,9 @@ def parse(argv: list[str]) -> tuple[dict, StarOptions]:
 
 # the options of a run (custar.cli.parse), besides the StarOptions fields
 RUN_OPTIONS = {"genomeDir", "readFilesIn", "readFilesPrefix", "runMode", "inputBAMfile", "outFileNamePrefix",
-               "outSAMtype", "genomeFastaFiles", "genomeSAindexNbases", "genomeChrBinNbits", "genomeSAsparseD",
-               "genomeSuffixLengthMax", "limitSjdbInsertNsj", "genomeConsensusFile", "genomeChainFiles"}
+               "outSAMtype", "outBAMcompression", "genomeFastaFiles", "genomeSAindexNbases", "genomeChrBinNbits",
+               "genomeSAsparseD", "genomeSuffixLengthMax", "limitSjdbInsertNsj", "genomeConsensusFile",
+               "genomeChainFiles"}
 
 
 def option_sections() -> list[tuple[str, list[tuple[str, str]]]]:
