@@ -9,10 +9,6 @@
 # Needs scripts/build_star.sh and tests/oracle/build.sh first.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-REFDATA=${REFDATA:-/path/to/refdata-gex-GRCm39-2024-A}
-GEX_R2=${GEX_R2:-/path/to/sample_S1_L001_R2_001.fastq.gz}
-GEX_R1=${GEX_R1:-${GEX_R2/_R2_/_R1_}}
-WL=${WL:-/path/to/3M-february-2018_TRU.txt.gz}
 STAR=$ROOT/.ref/STAR/source/STAR
 ORACLE=$ROOT/.ref/STAR-oracle/source/STAR
 STAR_NEW=${STAR_NEW:-$ROOT/.ref/STAR-master/bin/Linux_x86_64_static/STAR}
@@ -25,6 +21,9 @@ echo '--outFilterMultimapNmax 20 --alignSJoverhangMin 8 --alignSJDBoverhangMin 1
 echo '--outSAMflagOR 1024 --outSAMflagAND 3839 --outSAMtlen 2 --outSAMmode NoQS --outSAMmultNmax 2 --outSAMprimaryFlag AllBestScore --readMapNumber 12000 --quantMode TranscriptomeSAM GeneCounts' > misc_opts.txt
 # the genome, indexes, reads and the oracle (done once: prep.done; delete it to build them again)
 if [ ! -f prep.done ]; then
+: "${REFDATA:?set REFDATA to a Cell Ranger GRCm39 reference}" "${GEX_R2:?set GEX_R2 to a 10x GEX R2 FASTQ}"
+: "${WL:?set WL to the 10x 3M-february-2018 whitelist}"
+GEX_R1=${GEX_R1:-${GEX_R2/_R2_/_R1_}}
 awk '/^>/{p=($1==">chr19")} p' "$REFDATA/fasta/genome.fa" > chr19.fa
 zcat -f "$REFDATA"/genes/genes.gtf* | awk '$1=="chr19"' > chr19.gtf
 for v in dense:1 sparse2:2; do
