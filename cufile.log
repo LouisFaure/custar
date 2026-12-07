@@ -1,0 +1,3 @@
+ 19-11-2026 20:07:39:757 [pid=365842 tid=365842] NOTICE  cufio-drv:855 running in compatible mode
+ 19-11-2026 20:12:19:90 [pid=374537 tid=374537] NOTICE  cufio-drv:855 running in compatible mode
+ 19-11-2026 20:12:20:704 [pid=374537 tid=374537] ERROR  cufio-fs:68 mount options not specified for device in mount table /dev/dm-4
